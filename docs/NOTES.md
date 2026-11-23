@@ -25,6 +25,17 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - Public LB is noisy: 4 fast drone flights (2 physical flights × 2 IMUs) are ~39 % of a public
   score (742600). Trust val.
 
+## Baselines
+
+- **Strapdown integration does not work at all** (2026-11-23, `scripts/baseline_integration.py`,
+  `experiments/integration/val_report.txt`). Pure integration: val 4159 (AVE ~1000 m/s). Gyro-only
+  attitude tilts 3–6° (car, dog), 21° (human, end of trajectory) and 39° (drone after 60 s); each
+  degree leaks ~0.17 m/s² of gravity into the integrated acceleration. A velocity leak only helps by
+  pulling towards zero: train picks the smallest tau and still scores 5.8 on val vs 1.015 for zeros.
+  Even with GT attitude and GT start velocity, integration scores 68 (accelerometer bias over
+  minutes-long trajectories). The mean velocity is not observable by integration; it has to be
+  learned from motion patterns.
+
 ## Where the score is
 
 - Drone ≈ 64–65 % of the score for the documented top solutions (742640, 742600).
