@@ -2,59 +2,52 @@
 
 official_metric.py is a byte-for-byte copy of the leaderboard scorer
 (md5 8ed438823effaa14b69bbd8806e876bd, from the organizers' HF Space and starter kit). Only the
-per-window *solution* table is ours: the organizers never published how they reduce a trajectory's
-per-frame pose to one row per window, so build_solution() exposes that as parameters and
-`scripts/calibrate_solution.py` picks the convention whose ground-truth-velocity floor matches the
-published test floor (ATE20 0.151 m).
+per-window *solution* table is ours. What the host stated (docs/discussions/739576, section 4):
+orientation at the window midpoint, dt = ts[a+199] - ts[a] (= 0.995 s, windows sit 1.000 s apart),
+and ground-truth velocities score macro ATE20 0.106556 m on val. Which frame supplies the path point
+(gx, gy, gz) was not stated; scripts/calibrate_solution.py picks the offset that reproduces 0.106556.
 
 Note: the normalization constants (AVE_REF, ATE_REF) are test-set properties, so on val the all-zero
-submission does not score exactly 1.0. Compare models against each other, not against 1.0.
+submission does not score exactly 1.0 (7th place reported ~1.015). Compare runs against each other.
 """
-
-from typing import Literal
 
 import numpy as np
 import pandas as pd
 
 from timu import official_metric as official
-from timu.data import FS, PROCESSED_DIR, WIN, iter_trajs
+from timu.data import PROCESSED_DIR, WIN, iter_trajs
 
-At = Literal["start", "mid", "end"]
-
-# Chosen by scripts/calibrate_solution.py (see docs/NOTES.md); update both if re-calibrated.
-DEFAULT_CONVENTION = {"quat_at": "mid", "pos_at": "end"}
-
-
-def _frame(k: int, at: At, n: int) -> int:
-    i = {"start": k * WIN, "mid": k * WIN + WIN // 2, "end": (k + 1) * WIN}[at]
-    return min(i, n - 1)
+# Frame offsets inside window k (frame a = k*200 + offset) for the orientation and the GT path point.
+# Verified by scripts/calibrate_solution.py: reproduces the host val floor 0.106556 exactly (docs/NOTES.md).
+DEFAULT_CONVENTION = {"quat_offset": 100, "pos_offset": 199}
 
 
-def build_solution(split: str = "val", quat_at: At | None = None, pos_at: At | None = None) -> pd.DataFrame:
+def build_solution(
+    split: str = "val", quat_offset: int | None = None, pos_offset: int | None = None
+) -> pd.DataFrame:
     """Per-window solution table in the official format.
 
     Columns: window_id, traj_id, win_idx, platform, qx, qy, qz, qw, gx, gy, gz, dt, vx_gt, vy_gt, vz_gt.
-    quat_at / pos_at: which frame of window k supplies its orientation / ground-truth path point.
+    quat_offset / pos_offset: frame within the window (0..200, clipped to the trajectory end) that
+    supplies the orientation / the ground-truth path point.
     """
-    quat_at = quat_at or DEFAULT_CONVENTION["quat_at"]
-    pos_at = pos_at or DEFAULT_CONVENTION["pos_at"]
+    qo = DEFAULT_CONVENTION["quat_offset"] if quat_offset is None else quat_offset
+    po = DEFAULT_CONVENTION["pos_offset"] if pos_offset is None else pos_offset
     parts = []
     for traj_id, platform, rows, z in iter_trajs(split):
-        n = len(z["ts"])
-        ks = rows["win_idx"].to_numpy()
-        qi = np.array([_frame(k, quat_at, n) for k in ks])
-        pi = np.array([_frame(k, pos_at, n) for k in ks])
+        n, ts = len(z["ts"]), z["ts"]
+        a = rows["win_idx"].to_numpy() * WIN
         df = pd.DataFrame(
             {
                 "window_id": rows["window_id"].to_numpy(),
                 "traj_id": traj_id,
-                "win_idx": ks,
+                "win_idx": a // WIN,
                 "platform": platform,
             }
         )
-        df[["qx", "qy", "qz", "qw"]] = z["quat"][qi]
-        df[["gx", "gy", "gz"]] = z["pos"][pi]
-        df["dt"] = WIN / FS
+        df[["qx", "qy", "qz", "qw"]] = z["quat"][np.minimum(a + qo, n - 1)]
+        df[["gx", "gy", "gz"]] = z["pos"][np.minimum(a + po, n - 1)]
+        df["dt"] = ts[np.minimum(a + WIN - 1, n - 1)] - ts[a]
         df[["vx_gt", "vy_gt", "vz_gt"]] = rows[["vx", "vy", "vz"]].to_numpy()
         parts.append(df)
     return pd.concat(parts, ignore_index=True)
@@ -62,7 +55,7 @@ def build_solution(split: str = "val", quat_at: At | None = None, pos_at: At | N
 
 def load_solution(split: str = "val") -> pd.DataFrame:
     """Cached build_solution() with the default convention."""
-    tag = f"{DEFAULT_CONVENTION['quat_at']}-{DEFAULT_CONVENTION['pos_at']}"
+    tag = f"q{DEFAULT_CONVENTION['quat_offset']}-p{DEFAULT_CONVENTION['pos_offset']}"
     path = PROCESSED_DIR / f"{split}_solution_{tag}.parquet"
     if path.exists():
         return pd.read_parquet(path)

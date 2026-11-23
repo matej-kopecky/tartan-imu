@@ -1,0 +1,62 @@
+# Working notes
+
+Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids in brackets).
+
+## Local validation
+
+- `timu.metric` = official scorer + our per-window solution table. Host-stated conventions
+  (739576 §4.1): orientation at the window midpoint, `dt = ts[a+199] − ts[a]` = 0.995 s.
+  **Calibrated 2026-11-23:** orientation at frame a+100, path point at frame a+199 reproduces the
+  host's val floor exactly (GT velocities → macro ATE20 0.106556 m; car 0.0404, dog 0.0442,
+  drone 0.1553, human 0.1863). Path point at a+0 or a+100 is far off (0.67 / 0.37), so the
+  convention matters. `scripts/calibrate_solution.py` re-checks it.
+- Val references (official scorer, our solution table):
+
+  | submission | val score | AVE | ATE20 | drone AVE |
+  |---|---|---|---|---|
+  | ground truth | 0.0137 | 0 | 0.1066 | 0 |
+  | all zeros | 1.0146 | 0.7273 | 3.2829 | 1.556 |
+  | per-platform train mean (needs platform, reference only) | 1.0569 | 0.7237 | 3.6352 | 1.575 |
+
+  7th place reported all-zeros 1.015 on val (742640) — matches.
+- The `lb` column in `{train,val}_windows.csv` is empty everywhere (not documented).
+- Val is blind to one drone family: a high-angular-rate drone source has 63 train / **0 val** /
+  16 test trajectories (742600). Consider a train-side holdout of that family as a second check.
+- Public LB is noisy: 4 fast drone flights (2 physical flights × 2 IMUs) are ~39 % of a public
+  score (742600). Trust val.
+
+## Where the score is
+
+- Drone ≈ 64–65 % of the score for the documented top solutions (742640, 742600).
+- Per-window models plateau around val 0.30; trajectory context is the big lever (742640).
+- Neighbour-average oracle shows drone velocity barely autocorrelates at 1 s (lag-1 0.21) vs car
+  0.85 (742640): smoothing across windows helps car/dog/human far more than drone.
+
+## What worked for others (reported val / test)
+
+| who | model | key gains | val | test (official, all 89) | private LB |
+|---|---|---|---|---|---|
+| 7th place (742640) | bidirectional context over 16 s chunks, overlap-averaged, dense 20 Hz aux | context 0.30 → 0.2247; 30 → 60 epochs 0.2233 → 0.2030 | 0.203 | 0.219 | 0.161 |
+| URAD (742600) | staged CNN-BiGRU over 64 windows | phase re-cut augmentation 0.258 → 0.2275; ×1.02 output scale | 0.2026 | 0.280 | — |
+| V25b (740597) | TCN + rotary attention + gyro transport, 32 s | — | — | — | public 0.429 |
+
+Common ingredients: vector Huber/L2 on the window velocity, dense-rate auxiliary target, an
+integrated-displacement ("drift") loss for ATE20, small platform-classification auxiliary head,
+platform-uniform then trajectory-uniform sampling, checkpoint averaging. Code + weights for 7th
+place and URAD are public (links in DIGEST §5) — read them before designing our own.
+
+## Data quirks to handle
+
+- Drone-B: gyro z inverted relative to its own GT frame; accel not a rotation of GT specific force (742640).
+- Racing-drone flights recorded by two IMUs (one pitched ~45°), IMU↔GT time offsets −10 to −70 ms,
+  labels disagree by 0.15–0.9 m/s between the two IMUs (742640). Some dog trajectories have 40–150 ms offsets.
+- Don't filter by GT speed with a 5 m/s gate (drops the fast half of drone) (730777).
+- Shortest test trajectory: 14 windows; about half have < 65 windows (739861).
+
+## Plan
+
+1. ~~Data in; calibrate the solution convention; record val references.~~ Done 2026-11-23.
+2. EDA per platform (speed distributions, trajectory lengths, the quirks above).
+3. Per-window baseline (small 1-D CNN on CPU) → first late submission to anchor val vs LB.
+4. Trajectory-context model (BiGRU / TCN over chunks of windows, overlap-averaged) — the main lever.
+5. Then augmentation (phase re-cuts, yaw rotation), drift loss, sampling, longer training on Kaggle GPU.

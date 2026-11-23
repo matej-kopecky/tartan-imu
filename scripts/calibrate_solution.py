@@ -1,9 +1,9 @@
-"""Pick the per-window solution convention and record reference scores on val.
+"""Check the per-window solution convention and record reference scores on val.
 
-The organizers did not publish how a trajectory's per-frame pose becomes one solution row per window
-(which frame supplies the orientation and the path point). Scoring ground-truth velocities under each
-convention shows which one reproduces the published floor (ATE20 0.151 m on test): with the right
-convention integration of exact window-mean velocities should leave only the sub-second-curvature residual.
+The host stated midpoint orientation and dt = ts[a+199] - ts[a], and that ground-truth velocities
+score macro ATE20 0.106556 m on val (docs/discussions/739576 section 4.1). The frame that supplies
+the GT path point was not stated; this scores ground-truth velocities for several offsets and the
+one matching 0.106556 is the convention to keep in timu.metric.DEFAULT_CONVENTION.
 
 Also prints the all-zeros and per-platform-mean references on val (published test numbers in brackets).
 
@@ -28,23 +28,23 @@ def main():
     gt = sub_from(val, val[["vx", "vy", "vz"]].to_numpy())
 
     print(
-        "Ground-truth velocities on val, by convention (published test floor: ATE20 0.151, score 0.019-0.021)"
+        "Ground-truth velocities on val by convention (host: macro ATE20 0.106556; human 0.1863, drone 0.1553)"
     )
     rows = []
-    for q_at, p_at in itertools.product(("start", "mid", "end"), ("start", "end")):
-        d = score_detailed(gt, build_solution("val", quat_at=q_at, pos_at=p_at))
+    for q_off, p_off in itertools.product((99, 100), (0, 100, 199, 200)):
+        d = score_detailed(gt, build_solution("val", quat_offset=q_off, pos_offset=p_off))
         rows.append(
             {
-                "quat_at": q_at,
-                "pos_at": p_at,
+                "quat_offset": q_off,
+                "pos_offset": p_off,
                 "ATE20": d["ATE20"],
-                "score": d["score"],
+                "minus_0.106556": d["ATE20"] - 0.106556,
                 **{f"ATE20_{p}": a for p, a in d["per_platform"]["ATE20"].items()},
             }
         )
-    print(pd.DataFrame(rows).sort_values("ATE20").round(4).to_string(index=False))
+    print(pd.DataFrame(rows).sort_values("ATE20").round(6).to_string(index=False))
 
-    sol = build_solution("val")  # default convention from timu.metric
+    sol = build_solution("val")  # timu.metric.DEFAULT_CONVENTION
     print("\nAll zeros on val (test: AVE 0.736, ATE20 3.116, score 1.000 full test)")
     print(format_report(score_detailed(sub_from(val, np.zeros((len(val), 3))), sol)))
 

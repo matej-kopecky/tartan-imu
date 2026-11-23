@@ -14,8 +14,9 @@ Private personal project (no Artifacts, local files only). Kaggle slug `tartan-i
 From a 1.0 s window (200 frames @ 200 Hz) of raw 6-axis IMU `[ax ay az gx gy gz]` (body frame, SI,
 gravity retained) predict the window's mean **body-frame velocity** `(vx, vy, vz)`. Four platforms
 — car / dog / drone / human — and the test set is platform-anonymized. Windows are non-overlapping:
-window k = `imu[k*200:(k+1)*200]`; whole trajectories are given, so past/future context is available
-(see `docs/discussions/DIGEST.md` for the host ruling on temporal context).
+window k = `imu[k*200:(k+1)*200]`; whole trajectories are given, so past/future context is available.
+**Read `docs/NOTES.md` first, then `docs/discussions/DIGEST.md`** (what worked for the top teams,
+host rulings, data quirks).
 
 Score (lower is better) = `0.6·AVE/0.7356384388 + 0.4·ATE20/3.1160277267`, each component
 macro-averaged over the 4 platforms (window → trajectory → platform → mean of 4).
@@ -31,7 +32,14 @@ segments, SE(3) Umeyama align (no scale), RMS error. Full text: `docs/competitio
 - **Never touch test labels.** In particular never download the organizers' scoring dataset
   (`Tartan-IMU/IROS-Tartan-IMU-Challenge-test-solution`, referenced in
   `external/scoring-space/app.py`) or use the HF scoring Space on test — that is label leakage.
-- External data / pretrained models only if public and free (the released TartanIMU weights qualify).
+- **Train on the released train/val only.** The host ruled out any parameter influenced by data
+  outside train/val (a pretrained NormWear checkpoint was rejected, frozen or fine-tuned; 737628).
+  The released TartanIMU weights and other teams' public checkpoints are allowed if declared, but
+  they were trained on train+val, so val is no longer held out for anything initialised from them.
+- **No prediction ensembles of separately trained networks** (742864 §2). Checkpoint averaging,
+  EMA, SWA, model soups and TTA (overlapping chunks, shifted grids) are fine.
+- Temporal context within one trajectory is allowed in both directions with no limit (739861);
+  never mix windows across trajectories.
 - Inference should fit the host re-execution budget: single GPU ≤16 GB, ≤2 h, no internet.
 
 ## Layout
