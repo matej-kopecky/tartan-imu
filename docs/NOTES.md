@@ -44,6 +44,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   encoder from window_cnn_aux + BiGRU over 64-s chunks. Gains are car (platform score 0.38 → 0.24) and drone
   (0.84 → 0.60); dog and human barely move. On fast drone clips the GRU smooths toward the truth but
   under-shoots peaks.
+- **Round A (2026-11-23):** seed noise ≈ ±0.002 on val (ctx_gru_shift seed 0 vs 1: 0.2993 / 0.3005), so
+  treat differences < ~0.005 as noise. Drift loss at weight 0.2 hurt (0.333, worse on all platforms incl.
+  ATE20); our t counts 1-s windows, so it is ~4.5× 7th place's weight. Retry at ~0.05 later.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
