@@ -1,0 +1,13 @@
+{
+  "id": "matjkopeck/tartan-imu-gpu-runs",
+  "title": "tartan-imu-gpu-runs",
+  "code_file": "run.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": false,
+  "dataset_sources": ["matjkopeck/tartan-imu-code"],
+  "competition_sources": ["tartan-imu-challenge-iros2026"],
+  "kernel_sources": []
+}

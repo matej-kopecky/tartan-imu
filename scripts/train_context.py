@@ -20,7 +20,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from timu.data import PLATFORMS, REPO, WIN, iter_trajs, load_index, load_windows
+from timu.data import DATA_DIR, PLATFORMS, REPO, WIN, iter_trajs, load_index, load_windows
 from timu.integration import N_PHYS, chunk_features
 from timu.metric import format_report, load_solution, score_detailed
 from timu.models import ContextModel
@@ -55,6 +55,7 @@ def parse():
         "--traj-uniform", action="store_true", help="sample trajectories uniformly within a platform"
     )
     p.add_argument("--threads", type=int, default=6)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
 
@@ -123,23 +124,24 @@ def predict_traj(model, xw, L, raw=None):
     """
     model.eval()
     n = len(xw)
-    f = torch.cat([model.encoder(xw[i : i + 2048]) for i in range(0, n, 2048)])  # (n, d)
+    dev = next(model.parameters()).device
+    f = torch.cat([model.encoder(xw[i : i + 2048].to(dev)) for i in range(0, n, 2048)])  # (n, d)
 
     def phys(s, m):
         if not model.n_phys:
             return None
-        return torch.from_numpy(chunk_features(raw[s : s + m].reshape(-1, 6), m))
+        return torch.from_numpy(chunk_features(raw[s : s + m].reshape(-1, 6), m)).to(dev)
 
     if n <= L:
         ph = phys(0, n)
-        return model.forward_features(f[None], phys=None if ph is None else ph[None])[0][0].numpy()
+        return model.forward_features(f[None], phys=None if ph is None else ph[None])[0][0].cpu().numpy()
     stride = max(1, L // 4)
     starts = sorted(set(list(range(0, n - L + 1, stride)) + [n - L]))
     ph = torch.stack([phys(s, L) for s in starts]) if model.n_phys else None
     v = model.forward_features(torch.stack([f[s : s + L] for s in starts]), phys=ph)[0]
     w = (np.hanning(L + 2)[1:-1] + 0.1).astype(np.float32)
     acc, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
-    for s, vs in zip(starts, v.numpy(), strict=True):
+    for s, vs in zip(starts, v.cpu().numpy(), strict=True):
         acc[s : s + L] += vs * w[:, None]
         wsum[s : s + L] += w[:, None]
     return acc / wsum
@@ -168,7 +170,7 @@ def main():
         init = REPO / a.init
         norm = np.load(init / "norm.npz")
         mean, std = norm["mean"], norm["std"]
-        sd = torch.load(init / "best.pt")
+        sd = torch.load(init / "best.pt", map_location="cpu")
         model.encoder.load_state_dict(
             {k[len("encoder.") :]: v for k, v in sd.items() if k.startswith("encoder.")}
         )
@@ -195,6 +197,8 @@ def main():
     Xva, iva, Rva = norm_windows("val")
     sol = load_solution("val")
 
+    dev = torch.device(a.device)
+    model.to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
     n_params = sum(p.numel() for p in model.parameters())
@@ -211,8 +215,10 @@ def main():
             x, y, yd, ph, p, lens = sample_batch(
                 trajs, by_platform, rng, a.chunks, a.L, a.shift, mean[0], std[0], phys=a.phys
             )
+            x, y, yd, p = x.to(dev), y.to(dev), yd.to(dev), p.to(dev)
+            ph = None if ph is None else ph.to(dev)
             v, logits, dense = model(x, lens, ph)
-            mask = torch.arange(a.L)[None, :] < lens[:, None]
+            mask = torch.arange(a.L, device=dev)[None, :] < lens.to(dev)[:, None]
             err = torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6)
             loss_v = err[mask].mean()
             loss = loss_v
@@ -224,7 +230,7 @@ def main():
             if a.drift:
                 # body-frame displacement error accumulated over the chunk; /sqrt(t) keeps late steps from dominating
                 cum = torch.cumsum((v - y) * mask[..., None], dim=1)
-                t = torch.arange(1, a.L + 1, dtype=v.dtype)
+                t = torch.arange(1, a.L + 1, dtype=v.dtype, device=dev)
                 drift = torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :]
                 loss = loss + a.drift * drift[mask].mean()
             opt.zero_grad(set_to_none=True)
@@ -253,7 +259,7 @@ def main():
             best = (d["score"], ep)
             torch.save(model.state_dict(), out / "best.pt")
 
-    model.load_state_dict(torch.load(out / "best.pt"))
+    model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
     vpred = predict_split(model, Xva, iva, a.L, Rva)
     vpred.to_csv(out / "val_pred.csv", index=False)
     d = score_detailed(vpred, sol)
@@ -262,7 +268,7 @@ def main():
     print(report)
 
     Xte, ite, Rte = norm_windows("test")
-    sample = pd.read_csv(REPO / "data" / "raw" / "sample_submission.csv")
+    sample = pd.read_csv(DATA_DIR / "sample_submission.csv")
     tsub = (
         predict_split(model, Xte, ite, a.L, Rte).set_index("window_id").loc[sample["window_id"]].reset_index()
     )

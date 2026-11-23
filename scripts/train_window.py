@@ -16,7 +16,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from timu.data import PLATFORMS, REPO, load_index, load_windows
+from timu.data import DATA_DIR, PLATFORMS, REPO, load_index, load_windows
 from timu.metric import format_report, load_solution, score_detailed
 from timu.models import WindowModel
 
@@ -126,7 +126,7 @@ def main():
     (out / "report.txt").write_text(report)
     print(report)
 
-    sample = pd.read_csv(REPO / "data" / "raw" / "sample_submission.csv")
+    sample = pd.read_csv(DATA_DIR / "sample_submission.csv")
     tsub = as_sub(ite, predict(model, Xte_t)).set_index("window_id").loc[sample["window_id"]].reset_index()
     assert len(tsub) == len(load_index("test")) and np.isfinite(tsub[["vx", "vy", "vz"]].to_numpy()).all()
     tsub.to_csv(out / "test_submission.csv", index=False, float_format="%.5f")
