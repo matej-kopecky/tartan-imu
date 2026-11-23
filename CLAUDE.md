@@ -1,0 +1,67 @@
+# TartanIMU Challenge (Kaggle, IROS 2026) — workspace
+
+Private personal project (no Artifacts, local files only). Kaggle slug `tartan-imu-challenge-iros2026`.
+
+## Status
+
+- **The competition closed 2026-09-20 23:55 UTC.** We work post-deadline: Kaggle late submissions
+  get a public/private score but no ranking; the workshop eligibility steps (form, report, HF repo)
+  no longer apply. Final private LB: #1 0.1234, #10 ~0.171, organizers' baseline 0.456 (public 0.637).
+- Max 5 submissions/day. Log every submission in `submissions/LOG.md` (`scripts/submit.sh` does it).
+
+## Task in one paragraph
+
+From a 1.0 s window (200 frames @ 200 Hz) of raw 6-axis IMU `[ax ay az gx gy gz]` (body frame, SI,
+gravity retained) predict the window's mean **body-frame velocity** `(vx, vy, vz)`. Four platforms
+— car / dog / drone / human — and the test set is platform-anonymized. Windows are non-overlapping:
+window k = `imu[k*200:(k+1)*200]`; whole trajectories are given, so past/future context is available
+(see `docs/discussions/DIGEST.md` for the host ruling on temporal context).
+
+Score (lower is better) = `0.6·AVE/0.7356384388 + 0.4·ATE20/3.1160277267`, each component
+macro-averaged over the 4 platforms (window → trajectory → platform → mean of 4).
+AVE = mean ‖v_pred − v_gt‖. ATE20 = integrate predictions with GT orientation over ~20 m GT-path
+segments, SE(3) Umeyama align (no scale), RMS error. Full text: `docs/competition/evaluation.md`.
+
+## Rules we keep (even post-deadline)
+
+- **One unified model, one set of weights** for all four platforms. No inferring the platform of
+  test windows to route to separately trained experts. Internal adaptation (MoE / gating inside one
+  network) is allowed.
+- **Raw IMU only at inference.** GT pos/quat/vel are training labels only.
+- **Never touch test labels.** In particular never download the organizers' scoring dataset
+  (`Tartan-IMU/IROS-Tartan-IMU-Challenge-test-solution`, referenced in
+  `external/scoring-space/app.py`) or use the HF scoring Space on test — that is label leakage.
+- External data / pretrained models only if public and free (the released TartanIMU weights qualify).
+- Inference should fit the host re-execution budget: single GPU ≤16 GB, ≤2 h, no internet.
+
+## Layout
+
+```
+src/timu/data.py            loaders: load_index(split), load_traj, load_windows(split) -> (X[n,200,6], idx)
+src/timu/metric.py          local scorer on val: build_solution / load_solution / score_detailed
+src/timu/official_metric.py byte-exact leaderboard scorer (md5 8ed438823effaa14b69bbd8806e876bd) — do not edit
+scripts/download_data.sh    data -> data/raw (needs rules accepted on kaggle.com)
+scripts/calibrate_solution.py  choose per-window solution convention, print val reference scores
+scripts/submit.sh           validate + submit + log a CSV
+scripts/fetch_discussions.py   refresh docs/discussions/ (run with the kaggle tool's python)
+scripts/clone_external.sh   re-create external/
+docs/competition/           overview, data, evaluation, rules pages (fetched 2026-11-23)
+docs/discussions/           all 16 forum threads + DIGEST.md (solution writeups, host rulings)
+docs/NOTES.md               working notes: findings, ideas, what was tried
+experiments/README.md       experiment log (val score per run); run outputs in experiments/<name>/ (gitignored)
+submissions/                every CSV sent to Kaggle + LOG.md
+external/                   gitignored clones: TartanIMU (baseline code + starter), scoring-space, hf-model
+data/                       gitignored: raw/ (competition files), processed/ (caches)
+```
+
+## Workflow
+
+- Env: `uv sync`; run things with `uv run python ...`. Python 3.12, **CPU-only torch** (this
+  machine has no NVIDIA GPU: AMD iGPU, 12 cores, 30 GB RAM). For GPU training use Kaggle Notebooks
+  (free weekly GPU quota).
+- Validate on **val** with `timu.metric` (official scorer + our per-window solution table). The val
+  numbers are not normalized to all-zeros = 1.0 (the constants are test-set properties); compare runs
+  against each other and against the val all-zeros / baseline references from
+  `scripts/calibrate_solution.py`. Always look at the per-platform table: drone dominates the error.
+- Record every run (config, val score, per-platform AVE/ATE20) in `experiments/README.md`.
+- Before a late submission: train on train+val only after the recipe is fixed on val.
