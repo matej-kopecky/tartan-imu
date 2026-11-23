@@ -59,3 +59,50 @@ class WindowModel(nn.Module):
     def forward(self, x):
         f = self.encoder(x)
         return self.head(f), self.platform_head(f)
+
+
+class ContextModel(nn.Module):
+    """Window encoder per second + bidirectional GRU over a chunk of consecutive seconds.
+
+    forward(x, lengths): x (B, L, 6, 200) windows of one trajectory chunk each, lengths (B,) valid
+    windows per chunk (padding at the end). Returns velocity (B, L, 3) and platform logits (B, L, 4).
+    The head sees the GRU state and the window's own features (skip connection), so per-second detail
+    is not lost when context does not help (drone).
+    """
+
+    def __init__(
+        self,
+        channels=(32, 48, 64, 96),
+        hidden: int = 128,
+        layers: int = 2,
+        n_platforms: int = 4,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.encoder = WindowEncoder(channels)
+        d = self.encoder.out_dim
+        self.proj = nn.Sequential(nn.Linear(d, hidden), nn.LayerNorm(hidden), nn.SiLU())
+        self.gru = nn.GRU(
+            hidden, hidden, num_layers=layers, batch_first=True, bidirectional=True, dropout=dropout
+        )
+        self.head = nn.Sequential(nn.Linear(2 * hidden + d, hidden), nn.SiLU(), nn.Linear(hidden, 3))
+        self.platform_head = nn.Linear(2 * hidden, n_platforms)
+
+    def encode(self, x):  # (B, L, 6, T) -> (B, L, d)
+        B, L = x.shape[:2]
+        return self.encoder(x.flatten(0, 1)).view(B, L, -1)
+
+    def forward_features(self, f, lengths=None):  # f (B, L, d)
+        h = self.proj(f)
+        if lengths is not None and int(lengths.min()) < f.shape[1]:
+            packed = nn.utils.rnn.pack_padded_sequence(
+                h, lengths.cpu(), batch_first=True, enforce_sorted=False
+            )
+            h, _ = self.gru(packed)
+            h, _ = nn.utils.rnn.pad_packed_sequence(h, batch_first=True, total_length=f.shape[1])
+        else:
+            h, _ = self.gru(h)
+        return self.head(torch.cat([h, f], -1)), self.platform_head(h)
+
+    def forward(self, x, lengths=None):
+        return self.forward_features(self.encode(x), lengths)
