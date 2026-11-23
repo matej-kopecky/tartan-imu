@@ -35,6 +35,10 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   Even with GT attitude and GT start velocity, integration scores 68 (accelerometer bias over
   minutes-long trajectories). The mean velocity is not observable by integration; it has to be
   learned from motion patterns.
+- **Per-window CNN: val 0.404** (0.401 with a platform-classification head, within noise),
+  2026-11-23, `scripts/train_window.py`. 158K params, 20 epochs on CPU in ~12 min. Drone is half the
+  score (drone platform score 0.84 vs car 0.38, human 0.22, dog 0.18). 7th place reported ~0.30 for
+  their per-window ResNet (742640), so there is headroom even before adding context.
 
 ## Where the score is
 
@@ -68,6 +72,6 @@ place and URAD are public (links in DIGEST §5) — read them before designing o
 
 1. ~~Data in; calibrate the solution convention; record val references.~~ Done 2026-11-23.
 2. EDA per platform (speed distributions, trajectory lengths, the quirks above).
-3. Per-window baseline (small 1-D CNN on CPU) → first late submission to anchor val vs LB.
+3. ~~Per-window baseline (small 1-D CNN on CPU)~~ val 0.40. Late submission to anchor val vs LB: pending.
 4. Trajectory-context model (BiGRU / TCN over chunks of windows, overlap-averaged) — the main lever.
 5. Then augmentation (phase re-cuts, yaw rotation), drift loss, sampling, longer training on Kaggle GPU.
