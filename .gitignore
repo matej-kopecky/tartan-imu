@@ -29,3 +29,6 @@ kaggle.json
 .playwright-mcp/
 .DS_Store
 *.swp
+
+# Generated report (rebuild with scripts/make_report.py)
+/reports/
