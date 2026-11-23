@@ -5,6 +5,8 @@ the per-window token encoder of a later trajectory-context model.
 WindowModel: WindowEncoder + MLP head -> body-frame velocity (B, 3), plus optional platform logits.
 """
 
+import itertools
+
 import torch
 from torch import nn
 
@@ -38,7 +40,7 @@ class WindowEncoder(nn.Module):
             nn.BatchNorm1d(c0),
             nn.SiLU(),
         )
-        self.blocks = nn.Sequential(*[ResBlock1d(a, b) for a, b in zip(channels[:-1], channels[1:])])
+        self.blocks = nn.Sequential(*[ResBlock1d(a, b) for a, b in itertools.pairwise(channels)])
         self.out_dim = 2 * channels[-1]
 
     def forward(self, x):  # x: (B, 6, T)
