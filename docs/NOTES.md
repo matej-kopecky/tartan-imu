@@ -40,6 +40,16 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   score (drone platform score 0.84 vs car 0.38, human 0.22, dog 0.18). 7th place reported ~0.30 for
   their per-window ResNet (742640), so there is headroom even before adding context.
 
+## Val vs leaderboard
+
+| model | val | public | private | would rank (private, of 132) |
+|---|---|---|---|---|
+| window_cnn_aux | 0.401 | 0.607 | 0.434 | 115 |
+| organizers' baseline | — | 0.637 | 0.456 | — |
+
+Final private LB: #1 0.1234, #10 0.171, median 0.300. Private tracks val (+0.03); public sits
+~0.2 higher (the fast public drone flights).
+
 ## Where the score is
 
 - Drone ≈ 64–65 % of the score for the documented top solutions (742640, 742600).
@@ -72,6 +82,6 @@ place and URAD are public (links in DIGEST §5) — read them before designing o
 
 1. ~~Data in; calibrate the solution convention; record val references.~~ Done 2026-11-23.
 2. EDA per platform (speed distributions, trajectory lengths, the quirks above).
-3. ~~Per-window baseline (small 1-D CNN on CPU)~~ val 0.40. Late submission to anchor val vs LB: pending.
+3. ~~Per-window baseline (small 1-D CNN on CPU)~~ val 0.40 → LB public 0.607 / private 0.434.
 4. Trajectory-context model (BiGRU / TCN over chunks of windows, overlap-averaged) — the main lever.
 5. Then augmentation (phase re-cuts, yaw rotation), drift loss, sampling, longer training on Kaggle GPU.
