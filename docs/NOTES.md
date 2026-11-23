@@ -54,10 +54,11 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | model | val | public | private | would rank (private, of 132) |
 |---|---|---|---|---|
 | window_cnn_aux | 0.401 | 0.607 | 0.434 | 115 |
+| ctx_gru_shift | 0.299 | 0.479 | 0.325 | 77 |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
-Final private LB: #1 0.1234, #10 0.171, median 0.300. Private tracks val (+0.03); public sits
-~0.2 higher (the fast public drone flights).
+Final private LB: #1 0.1234, #10 0.171, median 0.300. Private tracks val (+0.03 both times); public
+sits 0.18-0.21 higher (the fast public drone flights).
 
 ## Where the score is
 
@@ -92,5 +93,5 @@ place and URAD are public (links in DIGEST §5) — read them before designing o
 1. ~~Data in; calibrate the solution convention; record val references.~~ Done 2026-11-23.
 2. EDA per platform (speed distributions, trajectory lengths, the quirks above).
 3. ~~Per-window baseline (small 1-D CNN on CPU)~~ val 0.40 → LB public 0.607 / private 0.434.
-4. ~~Trajectory-context model~~ BiGRU val 0.299 (with shifted cuts). Submit to anchor LB: pending.
+4. ~~Trajectory-context model~~ BiGRU val 0.299 (with shifted cuts) → LB public 0.479 / private 0.325.
 5. Then augmentation (phase re-cuts, yaw rotation), drift loss, sampling, longer training on Kaggle GPU.
