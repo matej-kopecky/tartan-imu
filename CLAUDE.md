@@ -71,5 +71,9 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
   numbers are not normalized to all-zeros = 1.0 (the constants are test-set properties); compare runs
   against each other and against the val all-zeros / baseline references from
   `scripts/calibrate_solution.py`. Always look at the per-platform table: drone dominates the error.
+- Kaggle GPU: edit `RUNS` in `kaggle_gpu/kernel/run.py`, then `kaggle_gpu/build_code_dataset.sh version`
+  (uploads src/, scripts/ and the encoder init as the private dataset `matjkopeck/tartan-imu-code`) and
+  `kaggle kernels push -p kaggle_gpu/kernel`. Results: `kaggle kernels output matjkopeck/tartan-imu-gpu-runs
+  -p build/gpu-out` (experiments/<run>/ with log, report, val_pred, test_submission).
 - Record every run (config, val score, per-platform AVE/ATE20) in `experiments/README.md`.
 - Before a late submission: train on train+val only after the recipe is fixed on val.
