@@ -99,3 +99,43 @@ def window_means(v: np.ndarray, win_idx: np.ndarray) -> np.ndarray:
     n_full = len(v) // WIN
     m = v[: n_full * WIN].reshape(n_full, WIN, 3).mean(1)
     return m[win_idx]
+
+
+N_PHYS = 15
+
+
+def chunk_features(imu: np.ndarray, n: int, dt: float = 1 / FS) -> np.ndarray:
+    """Strap-down features per window for a chunk of n consecutive windows (raw imu, SI units).
+
+    The gyro is integrated from the chunk start; gravity is estimated as the chunk mean of the specific force in
+    that frame (fine over tens of seconds, where net acceleration averages out). Per window k, at its midpoint:
+      [0:3]   gravity direction in the body frame (unit vector; a tilt estimate averaged over the chunk)
+      [3:6]   gravity-free velocity change from mid(k-1) to mid(k), in body frame k   (/2 m/s; 0 for k = 0)
+      [6:9]   same from mid(k) to mid(k+1), in body frame k                           (0 for the last window)
+      [9:12]  rotation vector body(k) -> body(k-1) frame change, i.e. of R_{k-1}^T R_k (rad; 0 for k = 0)
+      [12:15] rotation vector of R_k^T R_{k+1}                                         (rad; 0 for the last)
+    With these, v_k ≈ (R_{k-1}^T R_k)^T v_{k-1} + dv_prev_k: the GRU can carry velocity across seconds.
+    """
+    from scipy.spatial.transform import Rotation
+
+    T = n * WIN
+    x = imu[:T].astype(np.float64)
+    w, f = x[:, 3:], x[:, :3]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    f_c = np.einsum("tij,tj->ti", R, f)
+    g_c = f_c.mean(0)
+    v_c = np.cumsum((f_c - g_c) * dt, axis=0)
+    mids = np.arange(n) * WIN + WIN // 2
+    Rm, vm = R[mids], v_c[mids]
+    out = np.zeros((n, N_PHYS), np.float64)
+    out[:, 0:3] = np.einsum("nji,j->ni", Rm, g_c / max(np.linalg.norm(g_c), 1e-9))
+    if n > 1:
+        dv = np.diff(vm, axis=0)  # (n-1, 3) in chunk-start frame
+        out[1:, 3:6] = np.einsum("nji,nj->ni", Rm[1:], dv) / 2.0
+        out[:-1, 6:9] = np.einsum("nji,nj->ni", Rm[:-1], dv) / 2.0
+        rel = np.einsum("nji,njk->nik", Rm[:-1], Rm[1:])  # R_{k-1}^T R_k
+        rv = Rotation.from_matrix(rel).as_rotvec()
+        out[1:, 9:12] = rv
+        out[:-1, 12:15] = rv
+    return out.astype(np.float32)
