@@ -47,6 +47,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - **Round A (2026-11-23):** seed noise ≈ ±0.002 on val (ctx_gru_shift seed 0 vs 1: 0.2993 / 0.3005), so
   treat differences < ~0.005 as noise. Drift loss at weight 0.2 hurt (0.333, worse on all platforms incl.
   ATE20); our t counts 1-s windows, so it is ~4.5× 7th place's weight. Retry at ~0.05 later.
+- **Round B (2026-11-23):** dense sub-step head (`--dense 0.5`) → val 0.2901 (−0.009, beyond noise; drone
+  0.602 → 0.571). Strap-down features (`--phys`) → 0.2961 (−0.003, at the noise edge). Next: combine dense +
+  phys, longer training (GPU run `gpu_ctx_shift_e60` queued on Kaggle), drift loss retry at ~0.05.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
