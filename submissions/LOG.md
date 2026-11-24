@@ -9,3 +9,4 @@
 | 20261124T122426Z | `20261124T122426Z_test_submission.csv` | modal_all_e200: CNN+BiGRU, shift + dense + strap-down + traj-uniform, 200 epochs; val 0.2180 | 0.37767 / 0.25481 (would rank 41 / 49 of 132) |
 | 20261124T125311Z | `20261124T125311Z_test_submission.csv` | modal_all_tv_e200: modal_all_e200 recipe trained on train+val (val not held out), 200 epochs | 0.35882 / 0.23700 (would rank 36 / 38 of 132) |
 | 20261124T155441Z | `20261124T155441Z_test_submission.csv` | w_b_tv: CNN+BiGRU, world+body strap-down, gravity ch, L32/reg, drone time warp 0.8-2.0, 200 ep, train+val | 0.31743 / 0.19234 (would rank 18 / 18 of 132) |
+| 20261124T190007Z | `20261124T190007Z_test_submission.csv` | c_ft_e400_tv: w_b recipe + FiLM + 4 tokens/s, 400 epochs, train+val (train-only twin val 0.1748) | 0.28465 / 0.17213 (would rank 10 / 11 of 132) |

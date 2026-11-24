@@ -43,3 +43,5 @@ not normalized to all-zeros = 1.0). Run outputs (checkpoints, OOF predictions) g
 | 2026-11-24 | b_film_tok4 | w_b + FiLM + 4 tokens | **0.1839** | — | — | not submitted | −0.010 (best); fast-drone ratio 2x 0.95 |
 | 2026-11-24 | b_wide | w_b recipe, encoder 2x wide from scratch | 0.1947 | — | — | not submitted | no gain (loses the pretrained encoder init; 18 s/epoch) |
 | 2026-11-24 | b_e400 | w_b recipe, 400 epochs | 0.1867 | — | — | not submitted | −0.0074: longer training still pays with warp |
+| 2026-11-24 | c_ft_e400 | w_b recipe + FiLM + 4 tokens, 400 epochs | **0.1748** | — | — | not submitted | −0.009 vs 200 epochs; every platform better; speed ratio 2x 0.965 |
+| 2026-11-24 | c_ft_e400_tv | c_ft_e400 trained on train+val | (val trained on) | — | — | **0.2847 / 0.1721** | private rank **11**/132 (10th: 0.1710) |
