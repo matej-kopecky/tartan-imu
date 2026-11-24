@@ -60,6 +60,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - Compute (2026-11-24): Kaggle's free GPU queue took ~3.5 h to start v1 (24 min of T4 work); v2 waited 35+ min.
   Switched to Modal (`modal_gpu/timu_modal.py`): starts in ~1 min, L4 ~4 s/epoch, 2 runs in parallel,
   ~$0.3 per 100-epoch run from the $30 monthly credit ($8.39 used in Nov before this).
+- **100-epoch batch on Modal (2026-11-24):** shift + dense → 0.2407; + trajectory-uniform sampling → 0.2358;
+  + strap-down features → **0.2300** (best). At 25 epochs the physics features were noise (−0.003); at 100
+  they give −0.011, mostly human/dog/car. All curves still improving late. Batch cost ~$0.65 of Modal credit.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
