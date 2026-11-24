@@ -75,10 +75,13 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | window_cnn_aux | 0.401 | 0.607 | 0.434 | 115 |
 | ctx_gru_shift | 0.299 | 0.479 | 0.325 | 77 |
 | gpu_ctx_shift_e60 | 0.256 | 0.420 | 0.289 | 63 |
+| modal_dense_phys_e100 | 0.230 | 0.382 | 0.271 | 57 |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
-Final private LB: #1 0.1234, #10 0.171, median 0.300. Private tracks val (+0.03 every time so far); public
-sits 0.16-0.21 higher (the fast public drone flights). Final leaderboards saved in data/lb/.
+Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then
++0.041 for modal_dense_phys_e100: the val gain (−0.026) only partly reached private (−0.017). Watch this gap;
+val has no trajectories of the high-angular-rate drone family that is ~1/3 of test drones (742600).
+Public sits 0.15-0.21 higher (the fast public drone flights). Final leaderboards saved in data/lb/.
 
 ## Where the score is
 
