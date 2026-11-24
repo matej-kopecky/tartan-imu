@@ -38,3 +38,8 @@ not normalized to all-zeros = 1.0). Run outputs (checkpoints, OOF predictions) g
 | 2026-11-24 | w_b | q_all recipe + drone time warp p 0.5, s logU[0.8, 2.0] | **0.1941** | — | — | not submitted | −0.011 vs q_all (drone platform 0.411 -> 0.365); speed ratio 2x 0.93, AVE at 2x 1.53 -> 0.69 |
 | 2026-11-24 | w_a_tv | w_a trained on train+val | (val trained on) | — | — | not submitted | — |
 | 2026-11-24 | w_b_tv | w_b trained on train+val | (val trained on) | — | — | **0.3174 / 0.1923** | private 0.237 -> 0.192, rank 38 -> **18**/132 |
+| 2026-11-24 | b_film | w_b recipe + chunk FiLM conditioning | 0.1915 | — | — | not submitted | −0.0026 (last-5 −0.0015): borderline |
+| 2026-11-24 | b_tok4 | w_b recipe + 4 sub-second tokens per window into the GRU | 0.1845 | — | — | not submitted | −0.0096: real (car 0.147 → 0.132) |
+| 2026-11-24 | b_film_tok4 | w_b + FiLM + 4 tokens | **0.1839** | — | — | not submitted | −0.010 (best); fast-drone ratio 2x 0.95 |
+| 2026-11-24 | b_wide | w_b recipe, encoder 2x wide from scratch | 0.1947 | — | — | not submitted | no gain (loses the pretrained encoder init; 18 s/epoch) |
+| 2026-11-24 | b_e400 | w_b recipe, 400 epochs | 0.1867 | — | — | not submitted | −0.0074: longer training still pays with warp |

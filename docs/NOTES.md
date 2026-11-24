@@ -102,6 +102,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     per-window error, so at 1 Hz the IMU adds little. Oracle headroom is real (removing high-frequency error:
     val 0.163; per-recording offset+scale per axis: 0.168). Marco fuses at 10 Hz tokens with network
     uncertainty, exact window-mean factors, ZUPT and per-platform tuning — a larger build.
+- **Network improvements (2026-11-24, base w_b 0.1941):** 4 sub-second tokens per second into the GRU 0.1845
+  (−0.010, real); FiLM chunk conditioning 0.1915 (borderline); both 0.1839 (best); wide encoder from scratch
+  0.1947 (no gain); 400 epochs 0.1867 (−0.007). Batch ~$2.4 ($19.14 of $30 used in Nov).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
