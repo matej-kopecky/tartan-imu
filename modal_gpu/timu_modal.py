@@ -42,8 +42,8 @@ DEFAULT_RUNS = [
 @app.function(
     gpu=["L4", "A10G", "T4"], image=image, volumes={"/data": vol}, timeout=4 * 3600, cpu=4, memory=16384
 )
-def train(name: str, args: str):
-    """Run scripts/train_context.py once; copy experiments/<name>/ to the Volume (also on failure)."""
+def train(name: str, args: str, script: str = "train_context.py"):
+    """Run scripts/<script> once (default train_context.py); copy experiments/<name>/ to the Volume."""
     import os
     import shutil
     import subprocess
@@ -54,7 +54,7 @@ def train(name: str, args: str):
     os.makedirs(out, exist_ok=True)
     cmd = [
         sys.executable,
-        "scripts/train_context.py",
+        f"scripts/{script}",
         "--name",
         name,
         "--init",
@@ -83,7 +83,7 @@ def train(name: str, args: str):
 
 
 @app.local_entrypoint()
-def main(runs: str = ""):
-    configs = [r.split(":", 1) for r in (runs.split(";") if runs else DEFAULT_RUNS) if r.strip()]
+def main(runs: str = "", script: str = "train_context.py"):
+    configs = [(*r.split(":", 1), script) for r in (runs.split(";") if runs else DEFAULT_RUNS) if r.strip()]
     for name, rc, report in train.starmap(configs):
         print(f"== {name} exit {rc}\n{report}", flush=True)

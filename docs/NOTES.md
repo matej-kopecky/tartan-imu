@@ -77,6 +77,11 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   val ~0.17: heavy overfitting, so regularization pays. Fast-drone check (val drones replayed faster): every
   variant still predicts only ~62 % of the true speed at 2x (87 % at 1.3x) — the speed saturation is untouched
   and is the target of time-warp augmentation. Dense-head blend at inference and offset TTA: no gain.
+- **Profile (2026-11-24, `scripts/profile_context.py`, Modal A10, L32 + world feats + grav + warp):** 49.8 ms/step,
+  of which **batch preparation on the CPU is 35 ms (71 %)**; GPU forward+backward+optimizer only ~14 ms. Val
+  predict + score 1.5 s/epoch. Without warp (on a T4): batch prep 22 ms (41 %). The GPU mostly waits for numpy.
+  Hot spots in batch prep: quaternion integration (quat_mul/_cumprod_quat) for warped chunks, done twice (strap-down
+  track + gravity channels), then per-chunk window assembly. L32 doubled the step count vs L64, hence 2x epoch time.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
