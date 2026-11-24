@@ -72,6 +72,11 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - **Winning solutions studied (2026-11-24):** `docs/winners/` (13 teams). Key finding, verified on our data:
   299 of 337 drone recordings store a world-frame accelerometer (+ mirrored gyro); our strap-down features
   assume body frame. Ranked next steps in `docs/winners/README.md`.
+- **Quick-fixes batch (2026-11-24, base = modal_all_e200 0.2180):** world-law features 0.2155, gravity channels
+  0.2175 (val-neutral), L32 + dropout 0.3 + wd 0.1 0.2094, **all combined 0.2049** (best). Train AVE ~0.07 vs
+  val ~0.17: heavy overfitting, so regularization pays. Fast-drone check (val drones replayed faster): every
+  variant still predicts only ~62 % of the true speed at 2x (87 % at 1.3x) — the speed saturation is untouched
+  and is the target of time-warp augmentation. Dense-head blend at inference and offset TTA: no gain.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
