@@ -86,6 +86,10 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   integration per (warped) chunk, no per-step GPU sync for the loss, val scored every 5 epochs plus the last 10
   (`--eval-every`). Same config on the same A10: training-only epoch 8 s -> 2.16 s (now GPU-bound, ~14 ms/step),
   with val 9.5 -> 3.5 s. A 200-epoch run: ~33 min -> ~8-9 min, ~4x cheaper.
+- **Drone time warp (2026-11-24):** on top of q_all (0.2049): s logU[1.0, 1.6] -> 0.1964; **s logU[0.8, 2.0]
+  -> 0.1941**. Fast-drone check: speed ratio at 2x 0.62 -> 0.93, AVE at 2x 1.53 -> 0.69 — the saturation is
+  gone. Train+val twin w_b_tv: **private 0.192 (rank 18/132)**, from 0.237. The val→private gap shrank
+  (train-only 0.194 val vs 0.192 private for the train+val twin), consistent with test drones being faster.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
@@ -100,7 +104,8 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | gpu_ctx_shift_e60 | 0.256 | 0.420 | 0.289 | 63 |
 | modal_dense_phys_e100 | 0.230 | 0.382 | 0.271 | 57 |
 | modal_all_e200 | 0.218 | 0.378 | 0.255 | 49 |
-| modal_all_tv_e200 (train+val) | (0.086, trained on val) | 0.359 | **0.237** | **38** |
+| modal_all_tv_e200 (train+val) | (0.086, trained on val) | 0.359 | 0.237 | 38 |
+| w_b_tv (train+val; train-only twin w_b val 0.194) | — | 0.317 | **0.192** | **18** |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
 Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then

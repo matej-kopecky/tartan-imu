@@ -34,3 +34,7 @@ not normalized to all-zeros = 1.0). Run outputs (checkpoints, OOF predictions) g
 | 2026-11-24 | q_grav | modal_all_e200 recipe + 6 gravity channels (`--grav`) | 0.2175 | — | — | not submitted | −0.0005 on val (noise); human better, drone worse; other teams saw its gain on test, not val |
 | 2026-11-24 | q_reg | modal_all_e200 recipe, train L 32 / infer L 64, dropout 0.3, wd 0.1 | 0.2094 | — | — | not submitted | −0.0086: regularization pays (train AVE 0.07 vs val 0.17 = heavy overfitting) |
 | 2026-11-24 | q_all | world feats + grav + L32/dropout 0.3/wd 0.1, 200 epochs | **0.2049** | — | — | not submitted | −0.013 vs 0.218 (best); fast-drone check unchanged: 2x-speed ratio 0.62 (no fix for speed saturation) |
+| 2026-11-24 | w_a | q_all recipe + drone time warp p 0.5, s logU[1.0, 1.6] | 0.1964 | — | — | not submitted | −0.0085 vs q_all; fast-drone speed ratio at 2x 0.62 -> 0.90 |
+| 2026-11-24 | w_b | q_all recipe + drone time warp p 0.5, s logU[0.8, 2.0] | **0.1941** | — | — | not submitted | −0.011 vs q_all (drone platform 0.411 -> 0.365); speed ratio 2x 0.93, AVE at 2x 1.53 -> 0.69 |
+| 2026-11-24 | w_a_tv | w_a trained on train+val | (val trained on) | — | — | not submitted | — |
+| 2026-11-24 | w_b_tv | w_b trained on train+val | (val trained on) | — | — | **0.3174 / 0.1923** | private 0.237 -> 0.192, rank 38 -> **18**/132 |
