@@ -104,6 +104,54 @@ def window_means(v: np.ndarray, win_idx: np.ndarray) -> np.ndarray:
 N_PHYS = 15
 
 
+def _quat_rotvec(q: np.ndarray) -> np.ndarray:
+    """Unit quaternions (n, 4) xyzw -> rotation vectors (n, 3)."""
+    q = np.where(q[:, 3:4] < 0, -q, q)
+    v, w = q[:, :3], q[:, 3]
+    s = np.linalg.norm(v, axis=1)
+    k = np.where(s > 1e-12, 2.0 * np.arctan2(s, w) / np.maximum(s, 1e-12), 2.0 / np.maximum(w, 1e-12))
+    return v * k[:, None]
+
+
+class StrapdownTrack:
+    """Gyro attitude and specific-force prefix sums for one trajectory, integrated once.
+
+    Every chunk feature below depends on the chunk only through its gravity estimate (the chunk mean of the
+    specific force in a fixed frame); the rest is relative rotation between window midpoints and sums of the
+    specific force between them. Integrating the whole trajectory once and reading chunks off prefix sums gives
+    exactly the per-chunk integration (the chunk-start rotation cancels), at O(windows) cost per chunk.
+    """
+
+    def __init__(self, imu: np.ndarray, dt: float = 1 / FS):
+        x = np.asarray(imu, dtype=np.float64)
+        w = x[:, 3:]
+        dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)  # same trapezoidal increments as gyro_orientation
+        self.q = _cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq]))  # body(t) -> frame(0)
+        F = np.einsum("tij,tj->ti", quat_to_R(self.q), x[:, :3])
+        self.CF = np.concatenate([np.zeros((1, 3)), np.cumsum(F, axis=0)])  # CF[i] = sum_{j<i} F_j
+        self.dt = dt
+
+    def features(self, a: int, n: int) -> np.ndarray:
+        """Features (n, N_PHYS) for the chunk of n windows starting at sample a. See chunk_features."""
+        T = n * WIN
+        G = (self.CF[a + T] - self.CF[a]) / T  # chunk-mean specific force (gravity reaction), frame(0)
+        mids = a + np.arange(n) * WIN + WIN // 2
+        qm = self.q[mids]
+        Rm = quat_to_R(qm)
+        out = np.zeros((n, N_PHYS), np.float64)
+        out[:, 0:3] = np.einsum("nji,j->ni", Rm, G / max(np.linalg.norm(G), 1e-9))
+        if n > 1:
+            # sum over samples m_{k-1}+1 .. m_k of (F - G) dt, frame(0)
+            dv = (self.CF[mids[1:] + 1] - self.CF[mids[:-1] + 1] - G * WIN) * self.dt
+            out[1:, 3:6] = np.einsum("nji,nj->ni", Rm[1:], dv) / 2.0
+            out[:-1, 6:9] = np.einsum("nji,nj->ni", Rm[:-1], dv) / 2.0
+            conj = qm[:-1] * np.array([-1.0, -1.0, -1.0, 1.0])
+            rv = _quat_rotvec(quat_mul(conj, qm[1:]))  # R_{k-1}^T R_k
+            out[1:, 9:12] = rv
+            out[:-1, 12:15] = rv
+        return out.astype(np.float32)
+
+
 def chunk_features(imu: np.ndarray, n: int, dt: float = 1 / FS) -> np.ndarray:
     """Strap-down features per window for a chunk of n consecutive windows (raw imu, SI units).
 
@@ -115,27 +163,6 @@ def chunk_features(imu: np.ndarray, n: int, dt: float = 1 / FS) -> np.ndarray:
       [9:12]  rotation vector body(k) -> body(k-1) frame change, i.e. of R_{k-1}^T R_k (rad; 0 for k = 0)
       [12:15] rotation vector of R_k^T R_{k+1}                                         (rad; 0 for the last)
     With these, v_k ≈ (R_{k-1}^T R_k)^T v_{k-1} + dv_prev_k: the GRU can carry velocity across seconds.
+    For many chunks of one trajectory, build a StrapdownTrack once and call .features(a, n) instead.
     """
-    from scipy.spatial.transform import Rotation
-
-    T = n * WIN
-    x = imu[:T].astype(np.float64)
-    w, f = x[:, 3:], x[:, :3]
-    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
-    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
-    f_c = np.einsum("tij,tj->ti", R, f)
-    g_c = f_c.mean(0)
-    v_c = np.cumsum((f_c - g_c) * dt, axis=0)
-    mids = np.arange(n) * WIN + WIN // 2
-    Rm, vm = R[mids], v_c[mids]
-    out = np.zeros((n, N_PHYS), np.float64)
-    out[:, 0:3] = np.einsum("nji,j->ni", Rm, g_c / max(np.linalg.norm(g_c), 1e-9))
-    if n > 1:
-        dv = np.diff(vm, axis=0)  # (n-1, 3) in chunk-start frame
-        out[1:, 3:6] = np.einsum("nji,nj->ni", Rm[1:], dv) / 2.0
-        out[:-1, 6:9] = np.einsum("nji,nj->ni", Rm[:-1], dv) / 2.0
-        rel = np.einsum("nji,njk->nik", Rm[:-1], Rm[1:])  # R_{k-1}^T R_k
-        rv = Rotation.from_matrix(rel).as_rotvec()
-        out[1:, 9:12] = rv
-        out[:-1, 12:15] = rv
-    return out.astype(np.float32)
+    return StrapdownTrack(imu[: n * WIN], dt).features(0, n)

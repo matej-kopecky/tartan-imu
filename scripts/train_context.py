@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from timu.data import DATA_DIR, PLATFORMS, REPO, WIN, iter_trajs, load_index, load_windows
-from timu.integration import N_PHYS, chunk_features
+from timu.integration import N_PHYS, StrapdownTrack
 from timu.metric import format_report, load_solution, score_detailed
 from timu.models import ContextModel
 
@@ -63,7 +63,7 @@ def parse():
 N_SUB = 10  # dense sub-steps per window (20 samples = 0.1 s each)
 
 
-def load_train_trajs():
+def load_train_trajs(phys=False):
     trajs = []
     for _, platform, rows, z in iter_trajs("train"):
         trajs.append(
@@ -72,6 +72,7 @@ def load_train_trajs():
                 "vb": z["vel_body"].astype(np.float32),
                 "p": PLATFORMS.index(platform),
                 "n": len(rows),
+                "track": StrapdownTrack(z["imu"]) if phys else None,  # gyro integrated once per trajectory
             }
         )
     return trajs
@@ -93,7 +94,7 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, phys=False):
         ys.append(vb.reshape(m, WIN, 3).mean(1))
         yds.append(vb.reshape(m, N_SUB, WIN // N_SUB, 3).mean(2))
         if phys:
-            fs.append(chunk_features(raw, m))
+            fs.append(t["track"].features(a, m))
         ps.append(t["p"])
         lens.append(m)
     x = np.zeros((B, L, WIN, 6), np.float32)
@@ -117,7 +118,7 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, phys=False):
 
 
 @torch.no_grad()
-def predict_traj(model, xw, L, raw=None):
+def predict_traj(model, xw, L, raw=None, track=None):
     """xw: (n, 6, 200) normalised windows of one trajectory -> (n, 3) velocities.
 
     raw: (n, 200, 6) the same windows in SI units, needed when the model uses strap-down features.
@@ -127,10 +128,15 @@ def predict_traj(model, xw, L, raw=None):
     dev = next(model.parameters()).device
     f = torch.cat([model.encoder(xw[i : i + 2048].to(dev)) for i in range(0, n, 2048)])  # (n, d)
 
+    if model.n_phys and track is None:
+        track = StrapdownTrack(raw.reshape(-1, 6))
+    elif not model.n_phys:
+        track = None
+
     def phys(s, m):
-        if not model.n_phys:
+        if track is None:
             return None
-        return torch.from_numpy(chunk_features(raw[s : s + m].reshape(-1, 6), m)).to(dev)
+        return torch.from_numpy(track.features(s * WIN, m)).to(dev)
 
     if n <= L:
         ph = phys(0, n)
@@ -147,13 +153,23 @@ def predict_traj(model, xw, L, raw=None):
     return acc / wsum
 
 
-def predict_split(model, Xt, idx, L, Xraw=None):
+def predict_split(model, Xt, idx, L, Xraw=None, tracks=None):
+    """tracks: optional {traj_id: StrapdownTrack} cache (see build_tracks), reused across epochs."""
     out = np.zeros((len(idx), 3), np.float32)
-    for pos in idx.groupby("traj_id", sort=False).indices.values():  # idx is sorted by (traj_id, win_idx)
-        out[pos] = predict_traj(model, Xt[pos], L, None if Xraw is None else Xraw[pos])
+    for tid, pos in idx.groupby("traj_id", sort=False).indices.items():  # idx is sorted by (traj_id, win_idx)
+        raw = None if Xraw is None else Xraw[pos]
+        out[pos] = predict_traj(model, Xt[pos], L, raw, None if tracks is None else tracks[tid])
     return pd.DataFrame(
         {"window_id": idx["window_id"].to_numpy(), "vx": out[:, 0], "vy": out[:, 1], "vz": out[:, 2]}
     )
+
+
+def build_tracks(idx, Xraw):
+    """{traj_id: StrapdownTrack} over each trajectory's full windows (raw, SI units)."""
+    return {
+        tid: StrapdownTrack(Xraw[pos].reshape(-1, 6))
+        for tid, pos in idx.groupby("traj_id", sort=False).indices.items()
+    }
 
 
 def main():
@@ -180,7 +196,7 @@ def main():
         del Xtr
     np.savez(out / "norm.npz", mean=mean, std=std)
 
-    trajs = load_train_trajs()
+    trajs = load_train_trajs(phys=a.phys)
     by_platform = []
     for p in range(4):
         ids = [i for i, t in enumerate(trajs) if t["p"] == p]
@@ -195,6 +211,7 @@ def main():
         return Xn, idx, X
 
     Xva, iva, Rva = norm_windows("val")
+    tva = build_tracks(iva, Rva) if a.phys else None
     sol = load_solution("val")
 
     dev = torch.device(a.device)
@@ -239,7 +256,7 @@ def main():
             opt.step()
             sched.step()
             tot += loss_v.item()
-        d = score_detailed(predict_split(model, Xva, iva, a.L, Rva), sol)
+        d = score_detailed(predict_split(model, Xva, iva, a.L, Rva, tva), sol)
         row = {
             "epoch": ep,
             "train_ave": tot / steps,
@@ -260,7 +277,7 @@ def main():
             torch.save(model.state_dict(), out / "best.pt")
 
     model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
-    vpred = predict_split(model, Xva, iva, a.L, Rva)
+    vpred = predict_split(model, Xva, iva, a.L, Rva, tva)
     vpred.to_csv(out / "val_pred.csv", index=False)
     d = score_detailed(vpred, sol)
     report = f"{a.name}: best epoch {best[1]} of {a.epochs}, {n_params:,} params\n{format_report(d)}\n"

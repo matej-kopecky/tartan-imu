@@ -1,0 +1,53 @@
+"""StrapdownTrack (integrate once, read chunks off prefix sums) must equal per-chunk integration."""
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from timu.data import FS, WIN
+from timu.integration import N_PHYS, StrapdownTrack, _cumprod_quat, chunk_features, quat_exp, quat_to_R
+
+
+def chunk_features_reference(imu, n, dt=1 / FS):
+    """The original per-chunk implementation (integrates the gyro from the chunk start)."""
+    x = imu[: n * WIN].astype(np.float64)
+    w, f = x[:, 3:], x[:, :3]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    f_c = np.einsum("tij,tj->ti", R, f)
+    g_c = f_c.mean(0)
+    v_c = np.cumsum((f_c - g_c) * dt, axis=0)
+    mids = np.arange(n) * WIN + WIN // 2
+    Rm, vm = R[mids], v_c[mids]
+    out = np.zeros((n, N_PHYS))
+    out[:, 0:3] = np.einsum("nji,j->ni", Rm, g_c / np.linalg.norm(g_c))
+    dv = np.diff(vm, axis=0)
+    out[1:, 3:6] = np.einsum("nji,nj->ni", Rm[1:], dv) / 2.0
+    out[:-1, 6:9] = np.einsum("nji,nj->ni", Rm[:-1], dv) / 2.0
+    rv = Rotation.from_matrix(np.einsum("nji,njk->nik", Rm[:-1], Rm[1:])).as_rotvec()
+    out[1:, 9:12], out[:-1, 12:15] = rv, rv
+    return out
+
+
+def _imu(n_samples, seed=0):
+    rng = np.random.default_rng(seed)
+    t = np.arange(n_samples) / FS
+    imu = rng.normal(0, 0.5, (n_samples, 6))
+    imu[:, 2] += 9.81
+    imu[:, 3:] += np.stack([np.sin(0.3 * t), np.cos(0.2 * t), 0.8 * np.sin(0.05 * t)], 1)  # large rotations
+    return imu
+
+
+def test_track_matches_per_chunk_integration():
+    imu = _imu(300 * WIN + 37)
+    track = StrapdownTrack(imu)
+    for a, n in [(0, 64), (5 * WIN + 113, 64), (200 * WIN + 7, 40), (17, 1), (250 * WIN, 50)]:
+        ref = chunk_features_reference(imu[a:], n)
+        got = track.features(a, n)
+        np.testing.assert_allclose(got, ref, atol=2e-5, rtol=1e-4)
+
+
+def test_chunk_features_wrapper():
+    imu = _imu(70 * WIN)
+    np.testing.assert_allclose(
+        chunk_features(imu, 64), chunk_features_reference(imu, 64), atol=2e-5, rtol=1e-4
+    )
