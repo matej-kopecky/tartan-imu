@@ -9,6 +9,7 @@ Quaternions are (x, y, z, w), Hamilton, body-to-world, as in the data files.
 """
 
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 from scipy.signal import lfilter
 
 from timu.data import FS, WIN
@@ -101,7 +102,37 @@ def window_means(v: np.ndarray, win_idx: np.ndarray) -> np.ndarray:
     return m[win_idx]
 
 
-N_PHYS = 15
+N_PHYS = 15  # body-law strap-down features per window
+N_PHYS_WORLD = 28  # body law (15) + world law (12) + gyro-noise level (1), see StrapdownTrack
+
+
+_CONJ = np.array([-1.0, -1.0, -1.0, 1.0])
+
+
+def gravity_channels(
+    imu: np.ndarray, dt: float = 1 / FS, win_s: float = 4.0, sigma: float = 1.0
+) -> np.ndarray:
+    """Per-sample "down" estimates (N, 6) float32, as extra encoder input channels.
+
+    [0:3] gyro-compensated: the specific force is rotated into the gyro-integrated frame, low-passed over win_s
+          (weighted by a Gaussian trust exp(-(|f| - g)^2 / 2 sigma^2), so hard accelerations count less) and
+          rotated back into the body frame; unit vector. A non-causal complementary filter.
+    [3:6] plain low-pass of the accelerometer, unit vector (for world-frame recordings this is ~ e_z).
+    """
+    x = np.asarray(imu, dtype=np.float64)
+    f, w = x[:, :3], x[:, 3:]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    F = np.einsum("tij,tj->ti", R, f)
+    trust = np.exp(-((np.linalg.norm(f, axis=1) - 9.81) ** 2) / (2 * sigma**2))
+    k = max(1, int(win_s * FS))
+    num = uniform_filter1d(F * trust[:, None], k, axis=0, mode="nearest")
+    den = uniform_filter1d(trust, k, mode="nearest")
+    G = num / np.maximum(den, 1e-6)[:, None]
+    gb = np.einsum("tji,tj->ti", R, G)
+    plain = uniform_filter1d(f, k, axis=0, mode="nearest")
+    unit = lambda v: v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+    return np.concatenate([unit(gb), unit(plain)], axis=1).astype(np.float32)
 
 
 def _quat_rotvec(q: np.ndarray) -> np.ndarray:
@@ -122,7 +153,7 @@ class StrapdownTrack:
     exactly the per-chunk integration (the chunk-start rotation cancels), at O(windows) cost per chunk.
     """
 
-    def __init__(self, imu: np.ndarray, dt: float = 1 / FS):
+    def __init__(self, imu: np.ndarray, dt: float = 1 / FS, world: bool = False):
         x = np.asarray(imu, dtype=np.float64)
         w = x[:, 3:]
         dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)  # same trapezoidal increments as gyro_orientation
@@ -130,6 +161,16 @@ class StrapdownTrack:
         F = np.einsum("tij,tj->ti", quat_to_R(self.q), x[:, :3])
         self.CF = np.concatenate([np.zeros((1, 3)), np.cumsum(F, axis=0)])  # CF[i] = sum_{j<i} F_j
         self.dt = dt
+        self.world = world
+        if world:
+            # World law (most drone recordings): accel = a_world + g e_z, gyro = diag(1,-1,-1) omega_world.
+            # Velocity changes need no rotation; world rotations compose on the left: Q_t = dq_t ... dq_1,
+            # kept as P_t = conj(Q_t) = conj(dq_1) ... conj(dq_t) so the same prefix product applies.
+            self.CFw = np.concatenate([np.zeros((1, 3)), np.cumsum(x[:, :3], axis=0)])
+            ww = w * np.array([1.0, -1.0, -1.0])
+            dqw = quat_exp(0.5 * (ww[:-1] + ww[1:]) * dt) * _CONJ
+            self.Pw = _cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dqw]))
+            self.CN = np.concatenate([[0.0], np.cumsum((np.diff(w, axis=0) ** 2).sum(1))])  # gyro HF energy
 
     def features(self, a: int, n: int) -> np.ndarray:
         """Features (n, N_PHYS) for the chunk of n windows starting at sample a. See chunk_features."""
@@ -149,7 +190,21 @@ class StrapdownTrack:
             rv = _quat_rotvec(quat_mul(conj, qm[1:]))  # R_{k-1}^T R_k
             out[1:, 9:12] = rv
             out[:-1, 12:15] = rv
-        return out.astype(np.float32)
+        if not self.world:
+            return out.astype(np.float32)
+        ext = np.zeros((n, N_PHYS_WORLD - N_PHYS), np.float64)
+        Gw = (self.CFw[a + T] - self.CFw[a]) / T
+        if n > 1:
+            dvw = (self.CFw[mids[1:] + 1] - self.CFw[mids[:-1] + 1] - Gw * WIN) * self.dt  # world axes
+            ext[1:, 0:3] = dvw / 2.0
+            ext[:-1, 3:6] = dvw / 2.0
+            Pm = self.Pw[mids]
+            rvw = _quat_rotvec(quat_mul(Pm[1:] * _CONJ, Pm[:-1]))  # Q_k Q_{k-1}^* : world-frame increment
+            ext[1:, 6:9] = rvw
+            ext[:-1, 9:12] = rvw
+        hf = (self.CN[a + T - 1] - self.CN[a]) / max(T - 1, 1)
+        ext[:, 12] = np.log10(np.sqrt(hf) + 1e-6)  # gyro sample-to-sample noise level of the chunk
+        return np.concatenate([out, ext], axis=1).astype(np.float32)
 
 
 def chunk_features(imu: np.ndarray, n: int, dt: float = 1 / FS) -> np.ndarray:

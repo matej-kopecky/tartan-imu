@@ -1,14 +1,21 @@
-"""Baseline 2: window encoder + bidirectional GRU over chunks of consecutive seconds.
+"""Context model: window encoder + bidirectional GRU over chunks of consecutive seconds.
 
 Training: each step draws B chunks of up to L consecutive windows from single trajectories
-(platform uniform, then trajectory proportional to length, then a uniform start). With --shift,
+(platform uniform, then trajectory uniform or length-proportional, then a uniform start). With --shift,
 each chunk is cut at a random sample offset 0..199 instead of the official window grid; labels are
 recomputed exactly as the mean of vel_body over the shifted windows (targets are exactly that mean).
 Inference: per trajectory, encode every window once, run the GRU over overlapping chunks (stride
 L/4), average overlaps with a Hann weight (+ floor) so no window relies on a chunk edge.
 
-    uv run python scripts/train_context.py --name ctx_gru --init experiments/window_cnn_aux
-    uv run python scripts/train_context.py --name ctx_gru_shift --init experiments/window_cnn_aux --shift
+Inputs per trajectory are prepared once (prep_traj): raw IMU, optional strap-down track (--phys body law,
+--phys-world body + world law), optional gravity channels (--grav). The same path serves training,
+prediction, shifted-read TTA and the warped-speed check, so they cannot drift apart.
+
+At the end (final_eval): val score, dense-head blend sweep, offset TTA, and the fast-drone check
+(val drones replayed at 1.3/1.6/2x speed: AVE and predicted/true speed ratio). Results in report.txt and
+extra.json. `scripts/eval_context.py <run dir>` re-runs final_eval on a saved run.
+
+    uv run python scripts/train_context.py --name x --init experiments/window_cnn_aux --shift --dense 0.5 --phys
 """
 
 import argparse
@@ -20,23 +27,31 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from timu.data import DATA_DIR, PLATFORMS, REPO, WIN, iter_trajs, load_index, load_windows
-from timu.integration import N_PHYS, StrapdownTrack
+from timu.augment import classify_frame, time_warp
+from timu.data import DATA_DIR, PLATFORMS, REPO, WIN, iter_trajs, load_index, load_traj, load_windows
+from timu.integration import N_PHYS, N_PHYS_WORLD, StrapdownTrack, gravity_channels
 from timu.metric import format_report, load_solution, score_detailed
 from timu.models import ContextModel
 
+N_SUB = 10  # dense sub-steps per window (20 samples = 0.1 s each)
+N_GRAV = 6  # gravity channels (timu.integration.gravity_channels)
+TTA_OFFSETS = (0, 20, -20, 40, -40, 60, -60)
+WARP_SPEEDS = (1.0, 1.3, 1.6, 2.0)
 
-def parse():
+
+def parse(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--name", required=True)
     p.add_argument(
         "--init", default=None, help="experiment dir of a WindowModel to take the encoder + norm from"
     )
     p.add_argument("--epochs", type=int, default=25)
-    p.add_argument("--L", type=int, default=64, help="chunk length in windows (seconds)")
+    p.add_argument("--L", type=int, default=64, help="training chunk length in windows (seconds)")
+    p.add_argument("--infer-L", type=int, default=None, help="inference chunk length (default: --L)")
     p.add_argument("--chunks", type=int, default=16, help="chunks per batch")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4)
+    p.add_argument("--dropout", type=float, default=0.1, help="GRU inter-layer dropout")
     p.add_argument("--aux", type=float, default=0.1)
     p.add_argument("--shift", action="store_true", help="random sub-window phase offset augmentation")
     p.add_argument(
@@ -45,9 +60,11 @@ def parse():
         default=0.0,
         help="weight of the integrated-error loss mean_t |sum_{k<=t}(v_hat-v)|/sqrt(t) (targets ATE20)",
     )
+    p.add_argument("--phys", action="store_true", help="add body-law strap-down features (15 per window)")
     p.add_argument(
-        "--phys", action="store_true", help="add strap-down features (timu.integration.chunk_features)"
+        "--phys-world", action="store_true", help="add body- and world-law strap-down features (28)"
     )
+    p.add_argument("--grav", action="store_true", help="add 6 per-sample gravity-direction input channels")
     p.add_argument(
         "--dense", type=float, default=0.0, help="weight of a 10-sub-step dense velocity loss (0 = off)"
     )
@@ -60,122 +77,256 @@ def parse():
         action="store_true",
         help="also train on val (final-submission model): val is no longer held out, the last epoch is kept",
     )
+    p.add_argument(
+        "--no-extras", action="store_true", help="skip TTA / dense-blend / warped-speed evaluation"
+    )
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-N_SUB = 10  # dense sub-steps per window (20 samples = 0.1 s each)
+class Feat:
+    """What the model consumes besides the normalised raw IMU, derived from the flags."""
+
+    def __init__(self, a):
+        self.world = bool(a.phys_world)
+        self.n_phys = N_PHYS_WORLD if a.phys_world else (N_PHYS if a.phys else 0)
+        self.grav = bool(a.grav)
+        self.in_ch = 6 + (N_GRAV if a.grav else 0)
 
 
-def load_train_trajs(phys=False, splits=("train",)):
+def prep_traj(raw, feat):
+    """Per-trajectory inputs, computed once: raw IMU (float32), strap-down track, gravity channels."""
+    raw = np.asarray(raw, dtype=np.float32)
+    return {
+        "raw": raw,
+        "track": StrapdownTrack(raw, world=feat.world) if feat.n_phys else None,
+        "grav": gravity_channels(raw) if feat.grav else None,
+    }
+
+
+def windows(d, a, m, mean, std):
+    """m consecutive windows starting at sample a -> normalised (m, C, 200) float32 and phys (m, n_phys)."""
+    x = (d["raw"][a : a + m * WIN] - mean) / std
+    if d["grav"] is not None:
+        x = np.concatenate([x, d["grav"][a : a + m * WIN]], axis=1)
+    x = x.reshape(m, WIN, -1).transpose(0, 2, 1)
+    ph = d["track"].features(a, m) if d["track"] is not None else None
+    return np.ascontiguousarray(x, dtype=np.float32), ph
+
+
+def load_train_trajs(feat, splits=("train",)):
     trajs = []
     for _, platform, rows, z in (t for split in splits for t in iter_trajs(split)):
-        trajs.append(
-            {
-                "imu": z["imu"].astype(np.float32),  # raw SI units; normalised per batch
-                "vb": z["vel_body"].astype(np.float32),
-                "p": PLATFORMS.index(platform),
-                "n": len(rows),
-                "track": StrapdownTrack(z["imu"]) if phys else None,  # gyro integrated once per trajectory
-            }
-        )
+        d = prep_traj(z["imu"], feat)
+        d.update(vb=z["vel_body"].astype(np.float32), p=PLATFORMS.index(platform), n=len(rows))
+        trajs.append(d)
     return trajs
 
 
-def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, phys=False):
-    xs, ys, yds, fs, ps, lens = [], [], [], [], [], []
-    for _ in range(B):
+def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat):
+    x = np.zeros((B, L, feat.in_ch, WIN), np.float32)
+    y = np.zeros((B, L, 3), np.float32)
+    yd = np.zeros((B, L, N_SUB, 3), np.float32)
+    f = np.zeros((B, L, max(feat.n_phys, 1)), np.float32)
+    ps, lens = [], []
+    for i in range(B):
         ids, prob = by_platform[rng.integers(4)]
         t = trajs[ids[rng.choice(len(ids), p=prob)]]
         off = int(rng.integers(WIN)) if shift else 0
-        n = (len(t["imu"]) - off) // WIN
+        n = (len(t["raw"]) - off) // WIN
         m = min(L, n)
-        s = int(rng.integers(n - m + 1))
-        a = off + s * WIN
-        raw = t["imu"][a : a + m * WIN]
-        xs.append(raw.reshape(m, WIN, 6))
+        a = off + int(rng.integers(n - m + 1)) * WIN
+        xi, ph = windows(t, a, m, mean, std)
         vb = t["vb"][a : a + m * WIN]
-        ys.append(vb.reshape(m, WIN, 3).mean(1))
-        yds.append(vb.reshape(m, N_SUB, WIN // N_SUB, 3).mean(2))
-        if phys:
-            fs.append(t["track"].features(a, m))
+        x[i, :m], y[i, :m] = xi, vb.reshape(m, WIN, 3).mean(1)
+        yd[i, :m] = vb.reshape(m, N_SUB, WIN // N_SUB, 3).mean(2)
+        if ph is not None:
+            f[i, :m] = ph
         ps.append(t["p"])
         lens.append(m)
-    x = np.zeros((B, L, WIN, 6), np.float32)
-    y = np.zeros((B, L, 3), np.float32)
-    yd = np.zeros((B, L, N_SUB, 3), np.float32)
-    f = np.zeros((B, L, N_PHYS), np.float32)
-    for i, (xi, yi, ydi) in enumerate(zip(xs, ys, yds, strict=True)):
-        k = len(xi)
-        x[i, :k], y[i, :k], yd[i, :k] = (xi - mean) / std, yi, ydi
-        if phys:
-            f[i, :k] = fs[i]
-    x = torch.from_numpy(x).transpose(2, 3)  # (B, L, 6, 200)
     return (
-        x,
+        torch.from_numpy(x),
         torch.from_numpy(y),
         torch.from_numpy(yd),
-        torch.from_numpy(f) if phys else None,
+        torch.from_numpy(f) if feat.n_phys else None,
         torch.tensor(ps),
         torch.tensor(lens),
     )
 
 
 @torch.no_grad()
-def predict_traj(model, xw, L, raw=None, track=None):
-    """xw: (n, 6, 200) normalised windows of one trajectory -> (n, 3) velocities.
+def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
+    """n windows of a prepared trajectory starting at sample `start` -> (n, 3) velocities.
 
-    raw: (n, 200, 6) the same windows in SI units, needed when the model uses strap-down features.
+    with_dense: also return the mean of the dense sub-step head per window (or None if the model has none).
     """
     model.eval()
-    n = len(xw)
     dev = next(model.parameters()).device
-    f = torch.cat([model.encoder(xw[i : i + 2048].to(dev)) for i in range(0, n, 2048)])  # (n, d)
-
-    if model.n_phys and track is None:
-        track = StrapdownTrack(raw.reshape(-1, 6))
-    elif not model.n_phys:
-        track = None
+    x, _ = windows({**d, "track": None}, start, n, mean, std)
+    x = torch.from_numpy(x)
+    fs, subs = [], []
+    for i in range(0, n, 2048):
+        h = model.encoder.feature_map(x[i : i + 2048].to(dev))
+        fs.append(model.encoder.pool(h))
+        if with_dense and model.n_sub:
+            subs.append(torch.nn.functional.adaptive_avg_pool1d(h, model.n_sub).transpose(1, 2))
+    f = torch.cat(fs)
+    sub = torch.cat(subs) if subs else None
 
     def phys(s, m):
-        if track is None:
+        if d["track"] is None:
             return None
-        return torch.from_numpy(track.features(s * WIN, m)).to(dev)
+        return torch.from_numpy(d["track"].features(start + s * WIN, m)).to(dev)
 
     if n <= L:
-        ph = phys(0, n)
-        return model.forward_features(f[None], phys=None if ph is None else ph[None])[0][0].cpu().numpy()
-    stride = max(1, L // 4)
-    starts = sorted(set(list(range(0, n - L + 1, stride)) + [n - L]))
-    ph = torch.stack([phys(s, L) for s in starts]) if model.n_phys else None
-    v = model.forward_features(torch.stack([f[s : s + L] for s in starts]), phys=ph)[0]
-    w = (np.hanning(L + 2)[1:-1] + 0.1).astype(np.float32)
-    acc, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
-    for s, vs in zip(starts, v.cpu().numpy(), strict=True):
-        acc[s : s + L] += vs * w[:, None]
-        wsum[s : s + L] += w[:, None]
+        starts, Lc = [0], n
+    else:
+        stride = max(1, L // 4)
+        starts, Lc = sorted(set(list(range(0, n - L + 1, stride)) + [n - L])), L
+    ph = torch.stack([phys(s, Lc) for s in starts]) if d["track"] is not None else None
+    sb = torch.stack([sub[s : s + Lc] for s in starts]) if sub is not None else None
+    v, _, dense = model.forward_features(torch.stack([f[s : s + Lc] for s in starts]), phys=ph, sub=sb)
+    w = (np.hanning(Lc + 2)[1:-1] + 0.1).astype(np.float32)[:, None]
+    acc, accd, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
+    vd = dense.mean(2).cpu().numpy() if dense is not None else None
+    for j, s in enumerate(starts):
+        acc[s : s + Lc] += v[j].cpu().numpy() * w
+        if vd is not None:
+            accd[s : s + Lc] += vd[j] * w
+        wsum[s : s + Lc] += w
+    if with_dense:
+        return acc / wsum, (accd / wsum if vd is not None else None)
     return acc / wsum
 
 
-def predict_split(model, Xt, idx, L, Xraw=None, tracks=None):
-    """tracks: optional {traj_id: StrapdownTrack} cache (see build_tracks), reused across epochs."""
+def predict_offsets(model, d, n, L, mean, std, offsets=TTA_OFFSETS):
+    """Offset TTA: average reads whose windows are shifted by a few samples (window k gets the read of the
+    window starting at k*200 + delta); edge windows use the offsets that exist for them."""
+    acc, cnt = np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
+    for delta in offsets:
+        if delta == 0:
+            acc += predict_traj(model, d, n, L, mean, std)
+            cnt += 1
+        elif n > 1:
+            start, k0 = (delta, 0) if delta > 0 else (WIN + delta, 1)
+            acc[k0 : k0 + n - 1] += predict_traj(model, d, n - 1, L, mean, std, start=start)
+            cnt[k0 : k0 + n - 1] += 1
+    return acc / cnt
+
+
+def prep_split(idx, Xraw, feat):
+    """{traj_id: (prepared inputs, window positions)} for a split, from its cached windows."""
+    return {
+        tid: (prep_traj(Xraw[pos].reshape(-1, 6), feat), pos)
+        for tid, pos in idx.groupby("traj_id", sort=False).indices.items()
+    }
+
+
+def predict_split(model, idx, cache, L, mean, std, mode="plain"):
+    """mode: plain | dense (returns (window, dense-mean) frames) | tta."""
     out = np.zeros((len(idx), 3), np.float32)
-    for tid, pos in idx.groupby("traj_id", sort=False).indices.items():  # idx is sorted by (traj_id, win_idx)
-        raw = None if Xraw is None else Xraw[pos]
-        out[pos] = predict_traj(model, Xt[pos], L, raw, None if tracks is None else tracks[tid])
+    outd = np.zeros((len(idx), 3), np.float32) if mode == "dense" else None
+    for d, pos in cache.values():
+        if mode == "tta":
+            out[pos] = predict_offsets(model, d, len(pos), L, mean, std)
+        elif mode == "dense":
+            v, vd = predict_traj(model, d, len(pos), L, mean, std, with_dense=True)
+            out[pos] = v
+            outd[pos] = vd if vd is not None else v
+        else:
+            out[pos] = predict_traj(model, d, len(pos), L, mean, std)
+
+    def frame(o):
+        return pd.DataFrame(
+            {"window_id": idx["window_id"].to_numpy(), "vx": o[:, 0], "vy": o[:, 1], "vz": o[:, 2]}
+        )
+
+    return (frame(out), frame(outd)) if mode == "dense" else frame(out)
+
+
+def warp_check(model, feat, L, mean, std, speeds=WARP_SPEEDS):
+    """Fast-drone check: every val drone replayed at speed s (GT-exact warp); AVE and predicted/true speed."""
+    idx = load_index("val")
+    rows = []
+    for tid in idx.loc[idx.platform == "drone", "traj_id"].unique():
+        z = load_traj("val", tid, "drone")
+        frame = classify_frame(z["imu"], z["quat"])
+        for s in speeds:
+            imu, vel = time_warp(z["imu"], z["vel_body"], z["quat"], s, frame)
+            n = len(imu) // WIN
+            if n < 2:
+                continue
+            pred = predict_traj(model, prep_traj(imu, feat), n, L, mean, std)
+            true = vel[: n * WIN].reshape(n, WIN, 3).mean(1)
+            rows.append(
+                {
+                    "traj": tid,
+                    "frame": frame,
+                    "s": s,
+                    "AVE": float(np.linalg.norm(pred - true, axis=1).mean()),
+                    "speed_pred": float(np.linalg.norm(pred, axis=1).mean()),
+                    "speed_true": float(np.linalg.norm(true, axis=1).mean()),
+                }
+            )
+    df = pd.DataFrame(rows)
+    g = df.groupby("s")
     return pd.DataFrame(
-        {"window_id": idx["window_id"].to_numpy(), "vx": out[:, 0], "vy": out[:, 1], "vz": out[:, 2]}
+        {"AVE": g["AVE"].mean(), "speed_ratio": g["speed_pred"].sum() / g["speed_true"].sum(), "n": g.size()}
     )
 
 
-def build_tracks(idx, Xraw):
-    """{traj_id: StrapdownTrack} over each trajectory's full windows (raw, SI units)."""
-    return {
-        tid: StrapdownTrack(Xraw[pos].reshape(-1, 6))
-        for tid, pos in idx.groupby("traj_id", sort=False).indices.items()
-    }
+def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header):
+    """Write val_pred.csv, test_submission.csv, report.txt and extra.json for the loaded (best) model."""
+    Li = a.infer_L or a.L
+    vpred, vdense = predict_split(model, iva, cva, Li, mean, std, mode="dense")
+    vpred.to_csv(out / "val_pred.csv", index=False)
+    d = score_detailed(vpred, sol)
+    lines = [f"{header}\n{format_report(d)}\n"]
+    extra = {"val_score": d["score"]}
+    if not a.no_extras:
+        if model.n_sub:
+            sweep = {}
+            for wgt in (0.25, 0.5, 0.75, 1.0):
+                b = vpred.copy()
+                b[["vx", "vy", "vz"]] = (1 - wgt) * vpred[["vx", "vy", "vz"]] + wgt * vdense[
+                    ["vx", "vy", "vz"]
+                ]
+                sweep[wgt] = score_detailed(b, sol)["score"]
+            extra["dense_blend"] = sweep
+            lines.append(
+                "dense-head blend (weight -> val score): "
+                + ", ".join(f"{k}: {v:.4f}" for k, v in sweep.items())
+            )
+        dt = score_detailed(predict_split(model, iva, cva, Li, mean, std, mode="tta"), sol)
+        extra["tta_val_score"] = dt["score"]
+        lines.append(f"offset TTA {TTA_OFFSETS}: val {dt['score']:.4f} (plain {d['score']:.4f})")
+        wc = warp_check(model, feat, Li, mean, std)
+        extra["warp_check"] = wc.reset_index().to_dict(orient="records")
+        lines.append("fast-drone check (val drones replayed at speed s):\n" + wc.round(4).to_string())
+    report = "\n".join(lines) + "\n"
+    (out / "report.txt").write_text(report)
+    (out / "extra.json").write_text(json.dumps(extra, indent=2))
+    print(report, flush=True)
+
+    Xte, ite = load_windows("test")
+    sample = pd.read_csv(DATA_DIR / "sample_submission.csv")
+    tsub = predict_split(model, ite, prep_split(ite, Xte, feat), Li, mean, std)
+    tsub = tsub.set_index("window_id").loc[sample["window_id"]].reset_index()
+    assert len(tsub) == len(load_index("test")) and np.isfinite(tsub[["vx", "vy", "vz"]].to_numpy()).all()
+    tsub.to_csv(out / "test_submission.csv", index=False, float_format="%.5f")
+    print(f"wrote {out / 'test_submission.csv'}", flush=True)
+
+
+def build_model(a, feat):
+    return ContextModel(
+        hidden=a.hidden,
+        dropout=a.dropout,
+        n_phys=feat.n_phys,
+        n_sub=N_SUB if a.dense else 0,
+        in_ch=feat.in_ch,
+    )
 
 
 def main():
@@ -186,39 +337,42 @@ def main():
     out = REPO / "experiments" / a.name
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(vars(a), indent=2))
+    feat = Feat(a)
 
-    model = ContextModel(hidden=a.hidden, n_phys=N_PHYS if a.phys else 0, n_sub=N_SUB if a.dense else 0)
+    model = build_model(a, feat)
     if a.init:
         init = REPO / a.init
         norm = np.load(init / "norm.npz")
-        mean, std = norm["mean"], norm["std"]
-        sd = torch.load(init / "best.pt", map_location="cpu")
-        model.encoder.load_state_dict(
-            {k[len("encoder.") :]: v for k, v in sd.items() if k.startswith("encoder.")}
-        )
+        mean, std = norm["mean"][0], norm["std"][0]
+        sd = {
+            k[len("encoder.") :]: v
+            for k, v in torch.load(init / "best.pt", map_location="cpu").items()
+            if k.startswith("encoder.")
+        }
+        stem = sd["stem.0.weight"]  # (C0, 6, 7): extra input channels start at zero, so the init is unchanged
+        if stem.shape[1] < feat.in_ch:
+            sd["stem.0.weight"] = torch.cat(
+                [stem, stem.new_zeros(stem.shape[0], feat.in_ch - stem.shape[1], stem.shape[2])], 1
+            )
+        model.encoder.load_state_dict(sd)
     else:
         Xtr, _ = load_windows("train")
-        mean, std = Xtr.mean((0, 1), keepdims=True), Xtr.std((0, 1), keepdims=True)
+        mean, std = Xtr.mean((0, 1)), Xtr.std((0, 1))
         del Xtr
-    np.savez(out / "norm.npz", mean=mean, std=std)
+    np.savez(out / "norm.npz", mean=mean[None], std=std[None])
 
-    trajs = load_train_trajs(phys=a.phys, splits=("train", "val") if a.train_on_val else ("train",))
+    trajs = load_train_trajs(feat, splits=("train", "val") if a.train_on_val else ("train",))
     by_platform = []
     for p in range(4):
         ids = [i for i, t in enumerate(trajs) if t["p"] == p]
         n = np.ones(len(ids)) if a.traj_uniform else np.array([trajs[i]["n"] for i in ids], float)
         by_platform.append((ids, n / n.sum()))
-    n_train_windows = sum(t["n"] for t in trajs)
-    steps = n_train_windows // (a.chunks * a.L)
+    steps = sum(t["n"] for t in trajs) // (a.chunks * a.L)
 
-    def norm_windows(split):
-        X, idx = load_windows(split)
-        Xn = torch.from_numpy(((X - mean) / std).astype(np.float32).transpose(0, 2, 1).copy())
-        return Xn, idx, X
-
-    Xva, iva, Rva = norm_windows("val")
-    tva = build_tracks(iva, Rva) if a.phys else None
+    Xva, iva = load_windows("val")
+    cva = prep_split(iva, Xva, feat)
     sol = load_solution("val")
+    Li = a.infer_L or a.L
 
     dev = torch.device(a.device)
     model.to(dev)
@@ -226,7 +380,9 @@ def main():
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"{a.name}: {n_params:,} params, {steps} steps/epoch of {a.chunks}x{a.L}, shift={a.shift}", flush=True
+        f"{a.name}: {n_params:,} params, {steps} steps/epoch of {a.chunks}x{a.L}, in_ch {feat.in_ch}, "
+        f"n_phys {feat.n_phys}, shift={a.shift}",
+        flush=True,
     )
 
     log, best = [], (np.inf, None)
@@ -236,33 +392,33 @@ def main():
         tot = 0.0
         for _ in range(steps):
             x, y, yd, ph, p, lens = sample_batch(
-                trajs, by_platform, rng, a.chunks, a.L, a.shift, mean[0], std[0], phys=a.phys
+                trajs, by_platform, rng, a.chunks, a.L, a.shift, mean, std, feat
             )
             x, y, yd, p = x.to(dev), y.to(dev), yd.to(dev), p.to(dev)
             ph = None if ph is None else ph.to(dev)
             v, logits, dense = model(x, lens, ph)
             mask = torch.arange(a.L, device=dev)[None, :] < lens.to(dev)[:, None]
-            err = torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6)
-            loss_v = err[mask].mean()
+            loss_v = torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6)[mask].mean()
             loss = loss_v
             if a.aux:
                 loss = loss + a.aux * F.cross_entropy(logits[mask], p[:, None].expand(-1, a.L)[mask])
             if a.dense:
-                err_d = torch.sqrt(((dense - yd) ** 2).sum(-1) + 1e-6)  # (B, L, N_SUB)
-                loss = loss + a.dense * err_d[mask].mean()
+                loss = loss + a.dense * torch.sqrt(((dense - yd) ** 2).sum(-1) + 1e-6)[mask].mean()
             if a.drift:
                 # body-frame displacement error accumulated over the chunk; /sqrt(t) keeps late steps from dominating
                 cum = torch.cumsum((v - y) * mask[..., None], dim=1)
                 t = torch.arange(1, a.L + 1, dtype=v.dtype, device=dev)
-                drift = torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :]
-                loss = loss + a.drift * drift[mask].mean()
+                loss = (
+                    loss
+                    + a.drift * (torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :])[mask].mean()
+                )
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
             tot += loss_v.item()
-        d = score_detailed(predict_split(model, Xva, iva, a.L, Rva, tva), sol)
+        d = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol)
         row = {
             "epoch": ep,
             "train_ave": tot / steps,
@@ -283,22 +439,10 @@ def main():
             torch.save(model.state_dict(), out / "best.pt")
 
     model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
-    vpred = predict_split(model, Xva, iva, a.L, Rva, tva)
-    vpred.to_csv(out / "val_pred.csv", index=False)
-    d = score_detailed(vpred, sol)
     held = "VAL WAS TRAINED ON (not held out), last epoch kept" if a.train_on_val else f"best epoch {best[1]}"
-    report = f"{a.name}: {held} of {a.epochs}, {n_params:,} params\n{format_report(d)}\n"
-    (out / "report.txt").write_text(report)
-    print(report)
-
-    Xte, ite, Rte = norm_windows("test")
-    sample = pd.read_csv(DATA_DIR / "sample_submission.csv")
-    tsub = (
-        predict_split(model, Xte, ite, a.L, Rte).set_index("window_id").loc[sample["window_id"]].reset_index()
+    final_eval(
+        model, a, feat, mean, std, out, iva, cva, sol, f"{a.name}: {held} of {a.epochs}, {n_params:,} params"
     )
-    assert len(tsub) == len(load_index("test")) and np.isfinite(tsub[["vx", "vy", "vz"]].to_numpy()).all()
-    tsub.to_csv(out / "test_submission.csv", index=False, float_format="%.5f")
-    print(f"wrote {out / 'test_submission.csv'}")
 
 
 if __name__ == "__main__":

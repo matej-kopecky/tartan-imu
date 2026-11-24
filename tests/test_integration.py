@@ -51,3 +51,36 @@ def test_chunk_features_wrapper():
     np.testing.assert_allclose(
         chunk_features(imu, 64), chunk_features_reference(imu, 64), atol=2e-5, rtol=1e-4
     )
+
+
+def test_world_law_features():
+    """World-frame IMU (accel = a_w + g e_z, gyro = diag(1,-1,-1) w_world): world features recover the truth."""
+    from timu.integration import N_PHYS_WORLD
+
+    n_win = 40
+    t = np.arange(n_win * WIN + 1) / FS
+    om = 0.4  # world yaw rate, rad/s
+    acc_w = np.stack([0.5 * np.cos(0.3 * t), 0.2 * np.sin(0.7 * t), 0.1 * np.sin(1.1 * t)], 1)  # world accel
+    imu = np.zeros((len(t), 6))
+    imu[:, :3] = acc_w + [0, 0, 9.81]
+    imu[:, 5] = -om  # mirrored z
+    feats = StrapdownTrack(imu, world=True).features(0, n_win)
+    assert feats.shape == (n_win, N_PHYS_WORLD)
+    np.testing.assert_allclose(feats[:, :N_PHYS], StrapdownTrack(imu).features(0, n_win), atol=1e-6)
+    v = np.cumsum(acc_w, 0) / FS  # true world velocity (up to a constant)
+    mids = np.arange(n_win) * WIN + WIN // 2
+    dv_true = v[mids[1:]] - v[mids[:-1]]
+    dv_true -= acc_w[: n_win * WIN].mean(0) * WIN / FS  # gravity estimate = chunk-mean specific force
+    np.testing.assert_allclose(2 * feats[1:, 15:18], dv_true, atol=2e-3)
+    np.testing.assert_allclose(feats[1:, 21:24], np.tile([0, 0, om], (n_win - 1, 1)), atol=1e-6)
+
+
+def test_gravity_channels_static_tilt():
+    from timu.integration import gravity_channels
+
+    g = 9.81 * np.array([np.sin(0.3), 0.0, np.cos(0.3)])
+    imu = np.zeros((2000, 6))
+    imu[:, :3] = g
+    ch = gravity_channels(imu)
+    np.testing.assert_allclose(ch[:, :3], np.tile(g / 9.81, (2000, 1)), atol=1e-6)
+    np.testing.assert_allclose(ch[:, 3:], np.tile(g / 9.81, (2000, 1)), atol=1e-6)

@@ -87,10 +87,11 @@ class ContextModel(nn.Module):
         dropout: float = 0.1,
         n_phys: int = 0,
         n_sub: int = 0,
+        in_ch: int = 6,
     ):
         super().__init__()
-        self.n_phys, self.n_sub = n_phys, n_sub
-        self.encoder = WindowEncoder(channels)
+        self.n_phys, self.n_sub, self.in_ch = n_phys, n_sub, in_ch
+        self.encoder = WindowEncoder(channels, in_ch)
         d = self.encoder.out_dim
         self.proj = nn.Sequential(nn.Linear(d + n_phys, hidden), nn.LayerNorm(hidden), nn.SiLU())
         self.gru = nn.GRU(
