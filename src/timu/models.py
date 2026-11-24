@@ -70,12 +70,17 @@ class WindowModel(nn.Module):
 class ContextModel(nn.Module):
     """Window encoder per second + bidirectional GRU over a chunk of consecutive seconds.
 
-    forward(x, lengths, phys): x (B, L, 6, 200) windows of one trajectory chunk each, lengths (B,) valid
-    windows per chunk (padding at the end), phys (B, L, n_phys) optional strap-down features
-    (timu.integration.chunk_features). Returns velocity (B, L, 3), platform logits (B, L, 4) and, if
-    n_sub > 0, dense velocity (B, L, n_sub, 3) for n_sub equal sub-steps of each window.
-    The head sees the GRU state and the window's own features (skip connection), so per-second detail
-    is not lost when context does not help (drone). Defaults reproduce the original model exactly.
+    forward(x, lengths, phys): x (B, L, C_in, 200) windows of one trajectory chunk each, lengths (B,) valid
+    windows per chunk (padding at the end), phys (B, L, n_phys) optional strap-down features. Returns velocity
+    (B, L, 3), platform logits (B, L, 4) and, if n_sub > 0, dense velocity (B, L, n_sub, 3).
+    The head sees the GRU state and the window's own features (skip connection).
+
+    Options (defaults reproduce the original model exactly, so old checkpoints load):
+      tokens K > 1: each second enters the GRU as K sub-second tokens (adaptive-pooled encoder feature map +
+        a learned phase embedding); the GRU output is pooled back per second with learned softmax weights.
+      film: a chunk embedding (masked mean of the window features -> MLP -> 32-d) FiLM-modulates the GRU
+        output (zero-initialised, so it starts as identity); its platform logits are kept in
+        self.last_chunk_logits for an auxiliary loss. Internal conditioning: one network, no routing.
     """
 
     def __init__(
@@ -88,44 +93,86 @@ class ContextModel(nn.Module):
         n_phys: int = 0,
         n_sub: int = 0,
         in_ch: int = 6,
+        tokens: int = 1,
+        film: bool = False,
     ):
         super().__init__()
-        self.n_phys, self.n_sub, self.in_ch = n_phys, n_sub, in_ch
+        self.n_phys, self.n_sub, self.in_ch, self.tokens, self.film = n_phys, n_sub, in_ch, tokens, film
         self.encoder = WindowEncoder(channels, in_ch)
-        d = self.encoder.out_dim
-        self.proj = nn.Sequential(nn.Linear(d + n_phys, hidden), nn.LayerNorm(hidden), nn.SiLU())
+        d, c = self.encoder.out_dim, channels[-1]
+        if tokens > 1:
+            self.phase = nn.Parameter(torch.zeros(tokens, c))
+            self.proj_tok = nn.Sequential(nn.Linear(c + n_phys, hidden), nn.LayerNorm(hidden), nn.SiLU())
+            self.tok_pool = nn.Linear(2 * hidden, 1)
+        else:
+            self.proj = nn.Sequential(nn.Linear(d + n_phys, hidden), nn.LayerNorm(hidden), nn.SiLU())
         self.gru = nn.GRU(
             hidden, hidden, num_layers=layers, batch_first=True, bidirectional=True, dropout=dropout
         )
         self.head = nn.Sequential(nn.Linear(2 * hidden + d + n_phys, hidden), nn.SiLU(), nn.Linear(hidden, 3))
         self.platform_head = nn.Linear(2 * hidden, n_platforms)
         if n_sub:
-            c = channels[-1]
             self.dense_head = nn.Sequential(nn.Linear(2 * hidden + c, 64), nn.SiLU(), nn.Linear(64, 3))
+        if film:
+            self.emb = nn.Sequential(nn.Linear(d, 64), nn.SiLU(), nn.Linear(64, 32))
+            self.chunk_platform = nn.Linear(32, n_platforms)
+            self.film_layer = nn.Linear(32, 4 * hidden)
+            nn.init.zeros_(self.film_layer.weight)
+            nn.init.zeros_(self.film_layer.bias)
+        self.last_chunk_logits = None
 
     def encode(self, x, with_sub: bool = False):
-        """(B, L, 6, T) -> window features (B, L, d) and, if with_sub, sub-step features (B, L, n_sub, C)."""
+        """(B, L, C_in, T) -> window features (B, L, d), sub-step features (B, L, n_sub, C) if with_sub and
+        n_sub, and sub-second tokens (B, L, K, C) if tokens > 1 (else None)."""
         B, L = x.shape[:2]
         h = self.encoder.feature_map(x.flatten(0, 1))
         f = self.encoder.pool(h).view(B, L, -1)
-        if not (with_sub and self.n_sub):
-            return f, None
-        sub = nn.functional.adaptive_avg_pool1d(h, self.n_sub)  # (B*L, C, n_sub)
-        return f, sub.transpose(1, 2).reshape(B, L, self.n_sub, -1)
+        sub = tok = None
+        if with_sub and self.n_sub:
+            sub = (
+                nn.functional.adaptive_avg_pool1d(h, self.n_sub).transpose(1, 2).reshape(B, L, self.n_sub, -1)
+            )
+        if self.tokens > 1:
+            tok = (
+                nn.functional.adaptive_avg_pool1d(h, self.tokens)
+                .transpose(1, 2)
+                .reshape(B, L, self.tokens, -1)
+            )
+        return f, sub, tok
 
-    def forward_features(self, f, lengths=None, phys=None, sub=None):  # f (B, L, d)
-        if self.n_phys:
-            f = torch.cat([f, phys], -1)
-        h = self.proj(f)
-        if lengths is not None and int(lengths.min()) < f.shape[1]:
+    def _gru(self, h, lengths):
+        if lengths is not None and int(lengths.min()) < h.shape[1]:
             packed = nn.utils.rnn.pack_padded_sequence(
                 h, lengths.cpu(), batch_first=True, enforce_sorted=False
             )
-            h, _ = self.gru(packed)
-            h, _ = nn.utils.rnn.pad_packed_sequence(h, batch_first=True, total_length=f.shape[1])
+            out, _ = self.gru(packed)
+            out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=h.shape[1])
+            return out
+        return self.gru(h)[0]
+
+    def forward_features(self, f, lengths=None, phys=None, sub=None, tok=None):  # f (B, L, d)
+        B, L = f.shape[:2]
+        fin = torch.cat([f, phys], -1) if self.n_phys else f
+        if self.tokens > 1:
+            K = self.tokens
+            t = tok + self.phase
+            if self.n_phys:
+                t = torch.cat([t, phys[:, :, None, :].expand(-1, -1, K, -1)], -1)
+            ht = self._gru(self.proj_tok(t).reshape(B, L * K, -1), None if lengths is None else lengths * K)
+            ht = ht.view(B, L, K, -1)
+            h = (torch.softmax(self.tok_pool(ht), dim=2) * ht).sum(2)
         else:
-            h, _ = self.gru(h)
-        v = self.head(torch.cat([h, f], -1))
+            h = self._gru(self.proj(fin), lengths)
+        if self.film:
+            if lengths is None:
+                m = torch.ones(B, L, device=f.device)
+            else:
+                m = (torch.arange(L, device=f.device)[None, :] < lengths.to(f.device)[:, None]).float()
+            e = self.emb((f * m[..., None]).sum(1) / m.sum(1, keepdim=True).clamp(min=1))
+            self.last_chunk_logits = self.chunk_platform(e)
+            gamma, beta = self.film_layer(e).chunk(2, dim=-1)
+            h = h * (1 + gamma[:, None, :]) + beta[:, None, :]
+        v = self.head(torch.cat([h, fin], -1))
         dense = None
         if sub is not None:
             hs = h[:, :, None, :].expand(-1, -1, sub.shape[2], -1)
@@ -133,5 +180,5 @@ class ContextModel(nn.Module):
         return v, self.platform_head(h), dense
 
     def forward(self, x, lengths=None, phys=None):
-        f, sub = self.encode(x, with_sub=self.training)
-        return self.forward_features(f, lengths, phys, sub)
+        f, sub, tok = self.encode(x, with_sub=self.training)
+        return self.forward_features(f, lengths, phys, sub, tok)

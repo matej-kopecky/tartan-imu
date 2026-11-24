@@ -77,6 +77,14 @@ def parse(argv=None):
     p.add_argument(
         "--warp-platforms", default="drone", help="comma-separated platforms eligible for time warp"
     )
+    p.add_argument("--tokens", type=int, default=1, help="sub-second tokens per window fed to the GRU")
+    p.add_argument("--film", action="store_true", help="chunk-embedding FiLM conditioning of the GRU output")
+    p.add_argument(
+        "--enc-width",
+        type=int,
+        default=1,
+        help="encoder channel multiplier (!= 1: encoder trained from scratch)",
+    )
     p.add_argument("--hidden", type=int, default=128, help="GRU hidden size (per direction)")
     p.add_argument(
         "--train-on-val",
@@ -214,14 +222,17 @@ def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
     dev = next(model.parameters()).device
     x, _ = windows({**d, "track": None}, start, n, mean, std)
     x = torch.from_numpy(x)
-    fs, subs = [], []
+    fs, subs, toks = [], [], []
     for i in range(0, n, 2048):
         h = model.encoder.feature_map(x[i : i + 2048].to(dev))
         fs.append(model.encoder.pool(h))
         if with_dense and model.n_sub:
             subs.append(torch.nn.functional.adaptive_avg_pool1d(h, model.n_sub).transpose(1, 2))
+        if model.tokens > 1:
+            toks.append(torch.nn.functional.adaptive_avg_pool1d(h, model.tokens).transpose(1, 2))
     f = torch.cat(fs)
     sub = torch.cat(subs) if subs else None
+    tok = torch.cat(toks) if toks else None
 
     def phys(s, m):
         if d["track"] is None:
@@ -235,7 +246,10 @@ def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
         starts, Lc = sorted(set(list(range(0, n - L + 1, stride)) + [n - L])), L
     ph = torch.stack([phys(s, Lc) for s in starts]) if d["track"] is not None else None
     sb = torch.stack([sub[s : s + Lc] for s in starts]) if sub is not None else None
-    v, _, dense = model.forward_features(torch.stack([f[s : s + Lc] for s in starts]), phys=ph, sub=sb)
+    tb = torch.stack([tok[s : s + Lc] for s in starts]) if tok is not None else None
+    v, _, dense = model.forward_features(
+        torch.stack([f[s : s + Lc] for s in starts]), phys=ph, sub=sb, tok=tb
+    )
     w = (np.hanning(Lc + 2)[1:-1] + 0.1).astype(np.float32)[:, None]
     acc, accd, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
     vd = dense.mean(2).cpu().numpy() if dense is not None else None
@@ -406,12 +420,16 @@ def batch_loader(stream, workers, pin):
 
 
 def build_model(a, feat):
+    w = getattr(a, "enc_width", 1)
     return ContextModel(
+        channels=tuple(c * w for c in (32, 48, 64, 96)),
         hidden=a.hidden,
         dropout=a.dropout,
         n_phys=feat.n_phys,
         n_sub=N_SUB if a.dense else 0,
         in_ch=feat.in_ch,
+        tokens=getattr(a, "tokens", 1),
+        film=getattr(a, "film", False),
     )
 
 
@@ -429,6 +447,7 @@ def main():
         init = REPO / a.init
         norm = np.load(init / "norm.npz")
         mean, std = norm["mean"][0], norm["std"][0]
+    if a.init and a.enc_width == 1:  # a wider encoder cannot take the small one's weights: it starts fresh
         sd = {
             k[len("encoder.") :]: v
             for k, v in torch.load(init / "best.pt", map_location="cpu").items()
@@ -440,7 +459,7 @@ def main():
                 [stem, stem.new_zeros(stem.shape[0], feat.in_ch - stem.shape[1], stem.shape[2])], 1
             )
         model.encoder.load_state_dict(sd)
-    else:
+    if not a.init:
         Xtr, _ = load_windows("train")
         mean, std = Xtr.mean((0, 1)), Xtr.std((0, 1))
         del Xtr
@@ -491,6 +510,8 @@ def main():
             loss = loss_v
             if a.aux:
                 loss = loss + a.aux * F.cross_entropy(logits[mask], p[:, None].expand(-1, a.L)[mask])
+                if model.film:
+                    loss = loss + a.aux * F.cross_entropy(model.last_chunk_logits, p)
             if a.dense:
                 loss = loss + a.dense * torch.sqrt(((dense - yd) ** 2).sum(-1) + 1e-6)[mask].mean()
             if a.drift:
