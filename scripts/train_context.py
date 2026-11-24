@@ -54,6 +54,12 @@ def parse():
     p.add_argument(
         "--traj-uniform", action="store_true", help="sample trajectories uniformly within a platform"
     )
+    p.add_argument("--hidden", type=int, default=128, help="GRU hidden size (per direction)")
+    p.add_argument(
+        "--train-on-val",
+        action="store_true",
+        help="also train on val (final-submission model): val is no longer held out, the last epoch is kept",
+    )
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
@@ -63,9 +69,9 @@ def parse():
 N_SUB = 10  # dense sub-steps per window (20 samples = 0.1 s each)
 
 
-def load_train_trajs(phys=False):
+def load_train_trajs(phys=False, splits=("train",)):
     trajs = []
-    for _, platform, rows, z in iter_trajs("train"):
+    for _, platform, rows, z in (t for split in splits for t in iter_trajs(split)):
         trajs.append(
             {
                 "imu": z["imu"].astype(np.float32),  # raw SI units; normalised per batch
@@ -181,7 +187,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(vars(a), indent=2))
 
-    model = ContextModel(n_phys=N_PHYS if a.phys else 0, n_sub=N_SUB if a.dense else 0)
+    model = ContextModel(hidden=a.hidden, n_phys=N_PHYS if a.phys else 0, n_sub=N_SUB if a.dense else 0)
     if a.init:
         init = REPO / a.init
         norm = np.load(init / "norm.npz")
@@ -196,7 +202,7 @@ def main():
         del Xtr
     np.savez(out / "norm.npz", mean=mean, std=std)
 
-    trajs = load_train_trajs(phys=a.phys)
+    trajs = load_train_trajs(phys=a.phys, splits=("train", "val") if a.train_on_val else ("train",))
     by_platform = []
     for p in range(4):
         ids = [i for i, t in enumerate(trajs) if t["p"] == p]
@@ -272,7 +278,7 @@ def main():
             " ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()),
             flush=True,
         )
-        if d["score"] < best[0]:
+        if a.train_on_val or d["score"] < best[0]:  # trained on val: its score can't select, keep the last
             best = (d["score"], ep)
             torch.save(model.state_dict(), out / "best.pt")
 
@@ -280,7 +286,8 @@ def main():
     vpred = predict_split(model, Xva, iva, a.L, Rva, tva)
     vpred.to_csv(out / "val_pred.csv", index=False)
     d = score_detailed(vpred, sol)
-    report = f"{a.name}: best epoch {best[1]} of {a.epochs}, {n_params:,} params\n{format_report(d)}\n"
+    held = "VAL WAS TRAINED ON (not held out), last epoch kept" if a.train_on_val else f"best epoch {best[1]}"
+    report = f"{a.name}: {held} of {a.epochs}, {n_params:,} params\n{format_report(d)}\n"
     (out / "report.txt").write_text(report)
     print(report)
 

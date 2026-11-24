@@ -6,3 +6,4 @@
 | 20261123T161437Z | `20261123T161437Z_test_submission.csv` | ctx_gru_shift: window CNN encoder + BiGRU over 64-s chunks, shifted-cut augmentation; val 0.2993 | 0.47924 / 0.32490 (would rank 75 / 77 of 132) |
 | 20261124T090855Z | `20261124T090855Z_test_submission.csv` | gpu_ctx_shift_e60: CNN encoder + BiGRU, shifted cuts, 60 epochs on GPU; val 0.2564 | 0.41986 / 0.28858 (would rank 50 / 63 of 132) |
 | 20261124T104715Z | `20261124T104715Z_test_submission.csv` | modal_dense_phys_e100: CNN+BiGRU, shift + dense head + strap-down features, 100 epochs; val 0.2300 | 0.38249 / 0.27147 (would rank 43 / 57 of 132) |
+| 20261124T122426Z | `20261124T122426Z_test_submission.csv` | modal_all_e200: CNN+BiGRU, shift + dense + strap-down + traj-uniform, 200 epochs; val 0.2180 | 0.37767 / 0.25481 (would rank 41 / 49 of 132) |

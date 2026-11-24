@@ -79,6 +79,7 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | ctx_gru_shift | 0.299 | 0.479 | 0.325 | 77 |
 | gpu_ctx_shift_e60 | 0.256 | 0.420 | 0.289 | 63 |
 | modal_dense_phys_e100 | 0.230 | 0.382 | 0.271 | 57 |
+| modal_all_e200 | 0.218 | 0.378 | 0.255 | 49 |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
 Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then
