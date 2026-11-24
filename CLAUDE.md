@@ -71,7 +71,12 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
   numbers are not normalized to all-zeros = 1.0 (the constants are test-set properties); compare runs
   against each other and against the val all-zeros / baseline references from
   `scripts/calibrate_solution.py`. Always look at the per-platform table: drone dominates the error.
-- Kaggle GPU: edit `RUNS` in `kaggle_gpu/kernel/run.py`, then `kaggle_gpu/build_code_dataset.sh version`
+- **GPU, preferred: Modal** (~2 GPU jobs at once). Data is in the
+  Volume `timu-data` (`raw/`). From the repo root:
+  `modal run --detach modal_gpu/timu_modal.py --runs "name:train_context.py args;..."` (defaults = the
+  batch in DEFAULT_RUNS), progress `modal app logs tartan-imu`, results
+  `modal volume get timu-data experiments/<run> experiments/`. Starts in ~1 min; an L4 does ~4 s/epoch.
+- Kaggle GPU (fallback; the free queue has taken 35 min to 3.5 h to start): edit `RUNS` in `kaggle_gpu/kernel/run.py`, then `kaggle_gpu/build_code_dataset.sh version`
   (uploads src/, scripts/ and the encoder init as the private dataset `matjkopeck/tartan-imu-code`) and
   `kaggle kernels push -p kaggle_gpu/kernel`. Results: `kaggle kernels output matjkopeck/tartan-imu-gpu-runs
   -p build/gpu-out` (experiments/<run>/ with log, report, val_pred, test_submission).

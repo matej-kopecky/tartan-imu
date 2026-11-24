@@ -57,6 +57,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - Strap-down features are now cheap (2026-11-24): `StrapdownTrack` integrates the gyro once per trajectory and
   reads each chunk off prefix sums (exactly equal to per-chunk integration, `tests/test_integration.py`).
   Overhead 9.6 → 0.34 s/epoch for training, ~6 → 0.3 s for val prediction.
+- Compute (2026-11-24): Kaggle's free GPU queue took ~3.5 h to start v1 (24 min of T4 work); v2 waited 35+ min.
+  Switched to Modal (`modal_gpu/timu_modal.py`): starts in ~1 min, L4 ~4 s/epoch, 2 runs in parallel,
+  ~$0.3 per 100-epoch run from the $30 monthly credit ($8.39 used in Nov before this).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
