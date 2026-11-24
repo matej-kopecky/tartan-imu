@@ -69,6 +69,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - **Batch 3 (2026-11-24):** 400 epochs = 0.2147 (−0.003 vs 200: diminishing returns); GRU hidden 256 =
   0.2169 (no gain). **Training on train+val** with the e200 recipe: private 0.237 vs 0.255 for the train-only
   twin (−0.018) — data is now the lever that pays most. Batch cost ~$1.55 ($11.35 of $30 used in Nov).
+- **Winning solutions studied (2026-11-24):** `docs/winners/` (13 teams). Key finding, verified on our data:
+  299 of 337 drone recordings store a world-frame accelerometer (+ mirrored gyro); our strap-down features
+  assume body frame. Ranked next steps in `docs/winners/README.md`.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

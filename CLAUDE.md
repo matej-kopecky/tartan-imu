@@ -15,8 +15,8 @@ From a 1.0 s window (200 frames @ 200 Hz) of raw 6-axis IMU `[ax ay az gx gy gz]
 gravity retained) predict the window's mean **body-frame velocity** `(vx, vy, vz)`. Four platforms
 — car / dog / drone / human — and the test set is platform-anonymized. Windows are non-overlapping:
 window k = `imu[k*200:(k+1)*200]`; whole trajectories are given, so past/future context is available.
-**Read `docs/NOTES.md` first, then `docs/discussions/DIGEST.md`** (what worked for the top teams,
-host rulings, data quirks).
+**Read `docs/NOTES.md` first, then `docs/winners/README.md`** (how the top 10 solved it, ranked ideas)
+and `docs/discussions/DIGEST.md` (host rulings, data quirks).
 
 Score (lower is better) = `0.6·AVE/0.7356384388 + 0.4·ATE20/3.1160277267`, each component
 macro-averaged over the 4 platforms (window → trajectory → platform → mean of 4).
