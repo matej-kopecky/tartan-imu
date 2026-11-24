@@ -90,6 +90,18 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   -> 0.1941**. Fast-drone check: speed ratio at 2x 0.62 -> 0.93, AVE at 2x 1.53 -> 0.69 — the saturation is
   gone. Train+val twin w_b_tv: **private 0.192 (rank 18/132)**, from 0.237. The val→private gap shrank
   (train-only 0.194 val vs 0.192 private for the train+val twin), consistent with test drones being faster.
+- **Physics post-processing attempts (2026-11-24, `src/timu/physics.py`, on w_b val predictions 0.1941):** none
+  beats the network yet.
+  - 16-s rigid body-law chunk fit: much worse (gyro bias + gravity leakage grow quadratically).
+  - Window-level RTS with filtered gravity: best 0.1958. Joint velocity+gravity RTS: best 0.2016.
+  - Calibrated 13-state RTS (+ accel bias, mounting rotation, scale per recording): best 0.1950, only by
+    trusting the network almost fully. Works on synthetic data (all in tests/test_physics.py).
+  - Why (measured with TRUE velocity + gravity): the IMU's one-second velocity-change prediction disagrees with
+    the labels by car 0.08 / dog 0.17 / human 0.26 / body-drone 0.49 m/s; with an oracle per-recording
+    rotation+scale+bias calibration car 0.08 / dog 0.14 / human 0.09 / drone 0.12 — about the network's own
+    per-window error, so at 1 Hz the IMU adds little. Oracle headroom is real (removing high-frequency error:
+    val 0.163; per-recording offset+scale per axis: 0.168). Marco fuses at 10 Hz tokens with network
+    uncertainty, exact window-mean factors, ZUPT and per-platform tuning — a larger build.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

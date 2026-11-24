@@ -184,3 +184,82 @@ def gv_smooth(vhat, Phi, a, D, g0, sig_meas, sig_v, sig_g, sig_g0):
         G = Pf[k] @ Fs[k].T @ np.linalg.inv(Pp[k + 1])
         xs[k] = xf[k] + G @ (xs[k + 1] - xp[k + 1])
     return xs[:, :3], nis / max(3 * (n - 1), 1)
+
+
+def cal_transitions(raw: np.ndarray, n: int, dt: float = 1 / FS):
+    """gv_transitions plus B_k = R_{k+1}^T sum R_t dt (how a constant body-frame accel bias enters v_{k+1})."""
+    x = raw.astype(np.float64)
+    f, w = x[:, :3], x[:, 3:]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    C = np.concatenate([np.zeros((1, 3)), np.cumsum(np.einsum("tij,tj->ti", R, f), axis=0) * dt])
+    CR = np.concatenate([np.zeros((1, 3, 3)), np.cumsum(R, axis=0) * dt])
+    mids = np.arange(n) * WIN + WIN // 2
+    Rm = R[mids]
+    Phi = np.einsum("kji,kjl->kil", Rm[1:], Rm[:-1])
+    a = np.einsum("kji,kj->ki", Rm[1:], C[mids[1:] + 1] - C[mids[:-1] + 1])
+    B = np.einsum("kji,kjl->kil", Rm[1:], CR[mids[1:] + 1] - CR[mids[:-1] + 1])
+    return Phi, a, B, WIN * dt
+
+
+def _skew(v):
+    return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+
+
+def cal_smooth(vhat, Phi, a, B, D, g0, p):
+    """Kalman + RTS over state [v, g, b_a, dtheta, ds] (13): velocity and gravity per window (body frame), plus
+    per-recording constants estimated from the network: accelerometer bias b_a (body), a small mounting rotation
+    dtheta and scale ds of the IMU-derived velocity change (first order: a -> a + dtheta x a + ds a).
+
+        v_{k+1} = Phi (v + g D) + a - B b_a + dtheta x a + ds a,   g_{k+1} = Phi g,   constants fixed.
+
+    p: dict sig_meas, sig_v, sig_g, sig_g0 (gravity prior per window), sig_b0, sig_th0 (rad), sig_s0.
+    Returns (smoothed v (n,3), mean NIS per velocity dimension).
+    """
+    n, N = len(vhat), 13
+    I3 = np.eye(3)
+    H = np.zeros((6, N))
+    H[0:3, 0:3] = I3
+    H[3:6, 3:6] = I3
+    Rm = np.diag([p["sig_meas"] ** 2] * 3 + [p["sig_g0"] ** 2] * 3)
+    Q = np.diag([p["sig_v"] ** 2] * 3 + [p["sig_g"] ** 2] * 3 + [1e-8] * 7)
+    xf, Pf, xp, Pp = np.zeros((n, N)), np.zeros((n, N, N)), np.zeros((n, N)), np.zeros((n, N, N))
+    Fs = np.zeros((max(n - 1, 0), N, N))
+    x = np.concatenate([vhat[0], g0[0], np.zeros(7)])
+    P = np.diag(
+        [p["sig_meas"] ** 2] * 3
+        + [p["sig_g0"] ** 2] * 3
+        + [p["sig_b0"] ** 2] * 3
+        + [p["sig_th0"] ** 2] * 3
+        + [p["sig_s0"] ** 2]
+    )
+    nis = 0.0
+    for k in range(n):
+        if k > 0:
+            Ph, ak = Phi[k - 1], a[k - 1]
+            F = np.eye(N)
+            F[0:3, 0:3] = Ph
+            F[0:3, 3:6] = Ph * D
+            F[0:3, 6:9] = -B[k - 1]
+            F[0:3, 9:12] = -_skew(ak)  # dtheta x a = -[a]x dtheta
+            F[0:3, 12] = ak
+            F[3:6, 3:6] = Ph
+            Fs[k - 1] = F
+            x = F @ x
+            x[0:3] += ak
+            P = F @ P @ F.T + Q
+        xp[k], Pp[k] = x, P
+        z = np.concatenate([vhat[k], g0[k]])
+        S = H @ P @ H.T + Rm
+        r = z - H @ x
+        if k > 0:
+            nis += float(r[:3] @ np.linalg.solve(S[:3, :3], r[:3]))
+        K = P @ H.T @ np.linalg.inv(S)
+        x = x + K @ r
+        P = (np.eye(N) - K @ H) @ P
+        xf[k], Pf[k] = x, P
+    xs = xf.copy()
+    for k in range(n - 2, -1, -1):
+        G = Pf[k] @ Fs[k].T @ np.linalg.pinv(Pp[k + 1])
+        xs[k] = xf[k] + G @ (xs[k + 1] - xp[k + 1])
+    return xs[:, :3], nis / max(3 * (n - 1), 1)
