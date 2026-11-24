@@ -66,6 +66,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - **Combined batch (2026-11-24):** dense + phys + trajectory-uniform at 100 epochs = 0.2305 (same as without
   trajectory-uniform); + drift 0.05 = 0.2319 (no gain, drop it); **200 epochs = 0.2180** (best epoch 169).
   Training length keeps paying: 25 → 60 → 100 → 200 epochs. Batch cost ~$0.76 ($9.80 of $30 used in Nov).
+- **Batch 3 (2026-11-24):** 400 epochs = 0.2147 (−0.003 vs 200: diminishing returns); GRU hidden 256 =
+  0.2169 (no gain). **Training on train+val** with the e200 recipe: private 0.237 vs 0.255 for the train-only
+  twin (−0.018) — data is now the lever that pays most. Batch cost ~$1.55 ($11.35 of $30 used in Nov).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
@@ -80,6 +83,7 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | gpu_ctx_shift_e60 | 0.256 | 0.420 | 0.289 | 63 |
 | modal_dense_phys_e100 | 0.230 | 0.382 | 0.271 | 57 |
 | modal_all_e200 | 0.218 | 0.378 | 0.255 | 49 |
+| modal_all_tv_e200 (train+val) | (0.086, trained on val) | 0.359 | **0.237** | **38** |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
 Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then
