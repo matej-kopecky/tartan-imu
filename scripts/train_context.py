@@ -71,6 +71,12 @@ def parse(argv=None):
     p.add_argument(
         "--traj-uniform", action="store_true", help="sample trajectories uniformly within a platform"
     )
+    p.add_argument("--warp-p", type=float, default=0.0, help="probability to time-warp a chunk (0 = off)")
+    p.add_argument("--warp-min", type=float, default=1.0, help="time-warp speed factor range (log-uniform)")
+    p.add_argument("--warp-max", type=float, default=1.6)
+    p.add_argument(
+        "--warp-platforms", default="drone", help="comma-separated platforms eligible for time warp"
+    )
     p.add_argument("--hidden", type=int, default=128, help="GRU hidden size (per direction)")
     p.add_argument(
         "--train-on-val",
@@ -116,16 +122,40 @@ def windows(d, a, m, mean, std):
     return np.ascontiguousarray(x, dtype=np.float32), ph
 
 
-def load_train_trajs(feat, splits=("train",)):
+def load_train_trajs(feat, splits=("train",), warp_platforms=()):
     trajs = []
     for _, platform, rows, z in (t for split in splits for t in iter_trajs(split)):
         d = prep_traj(z["imu"], feat)
         d.update(vb=z["vel_body"].astype(np.float32), p=PLATFORMS.index(platform), n=len(rows))
+        if (
+            platform in warp_platforms
+        ):  # GT attitude and sensor law, only to synthesise warped training chunks
+            d.update(quat=z["quat"].astype(np.float32), frame=classify_frame(z["imu"], z["quat"]))
         trajs.append(d)
     return trajs
 
 
-def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat):
+def warped_chunk(t, rng, L, wmin, wmax, feat):
+    """Replay a random stretch of trajectory t at a random speed s (log-uniform in [wmin, wmax]).
+
+    Returns (prepared inputs of the warped stretch, its velocity, m windows) or None if t is too short.
+    Strap-down features and gravity channels are recomputed on the warped signal.
+    """
+    s = float(np.exp(rng.uniform(np.log(wmin), np.log(wmax))))
+    N = len(t["raw"])
+    m = min(L, int((N - 2) / (s * WIN)))
+    if m < 1:
+        return None
+    need = int(np.ceil((m * WIN - 1) * s)) + 2
+    a = int(rng.integers(0, N - need + 1))
+    imu, vel = time_warp(
+        t["raw"][a : a + need], t["vb"][a : a + need], t["quat"][a : a + need], s, t["frame"]
+    )
+    return prep_traj(imu[: m * WIN], feat), vel[: m * WIN], m
+
+
+def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=None):
+    """warp: None or (p, wmin, wmax); applies to trajectories loaded with quat/frame (see load_train_trajs)."""
     x = np.zeros((B, L, feat.in_ch, WIN), np.float32)
     y = np.zeros((B, L, 3), np.float32)
     yd = np.zeros((B, L, N_SUB, 3), np.float32)
@@ -134,12 +164,19 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat):
     for i in range(B):
         ids, prob = by_platform[rng.integers(4)]
         t = trajs[ids[rng.choice(len(ids), p=prob)]]
-        off = int(rng.integers(WIN)) if shift else 0
-        n = (len(t["raw"]) - off) // WIN
-        m = min(L, n)
-        a = off + int(rng.integers(n - m + 1)) * WIN
-        xi, ph = windows(t, a, m, mean, std)
-        vb = t["vb"][a : a + m * WIN]
+        w = None
+        if warp and "quat" in t and rng.random() < warp[0]:
+            w = warped_chunk(t, rng, L, warp[1], warp[2], feat)
+        if w is not None:
+            dw, vb, m = w
+            xi, ph = windows(dw, 0, m, mean, std)
+        else:
+            off = int(rng.integers(WIN)) if shift else 0
+            n = (len(t["raw"]) - off) // WIN
+            m = min(L, n)
+            a = off + int(rng.integers(n - m + 1)) * WIN
+            xi, ph = windows(t, a, m, mean, std)
+            vb = t["vb"][a : a + m * WIN]
         x[i, :m], y[i, :m] = xi, vb.reshape(m, WIN, 3).mean(1)
         yd[i, :m] = vb.reshape(m, N_SUB, WIN // N_SUB, 3).mean(2)
         if ph is not None:
@@ -361,7 +398,9 @@ def main():
         del Xtr
     np.savez(out / "norm.npz", mean=mean[None], std=std[None])
 
-    trajs = load_train_trajs(feat, splits=("train", "val") if a.train_on_val else ("train",))
+    warp_platforms = tuple(a.warp_platforms.split(",")) if a.warp_p > 0 else ()
+    trajs = load_train_trajs(feat, ("train", "val") if a.train_on_val else ("train",), warp_platforms)
+    warp = (a.warp_p, a.warp_min, a.warp_max) if a.warp_p > 0 else None
     by_platform = []
     for p in range(4):
         ids = [i for i, t in enumerate(trajs) if t["p"] == p]
@@ -392,7 +431,7 @@ def main():
         tot = 0.0
         for _ in range(steps):
             x, y, yd, ph, p, lens = sample_batch(
-                trajs, by_platform, rng, a.chunks, a.L, a.shift, mean, std, feat
+                trajs, by_platform, rng, a.chunks, a.L, a.shift, mean, std, feat, warp
             )
             x, y, yd, p = x.to(dev), y.to(dev), yd.to(dev), p.to(dev)
             ph = None if ph is None else ph.to(dev)
