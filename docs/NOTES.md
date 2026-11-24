@@ -54,6 +54,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   0.2961) at 5-6 s/epoch instead of ~55. **Training 60 instead of 25 epochs: val 0.2564 (−0.043)**, the
   largest single gain so far, mostly drone (platform score 0.602 → 0.488). Undertrained models were the
   main limit; 7th place trained up to 160 epochs.
+- Strap-down features are now cheap (2026-11-24): `StrapdownTrack` integrates the gyro once per trajectory and
+  reads each chunk off prefix sums (exactly equal to per-chunk integration, `tests/test_integration.py`).
+  Overhead 9.6 → 0.34 s/epoch for training, ~6 → 0.3 s for val prediction.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
