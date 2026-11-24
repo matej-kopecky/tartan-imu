@@ -1,0 +1,186 @@
+"""Physics post-processing: fit IMU-consistent velocity curves to the network's window predictions.
+
+The IMU pins down the *shape* of the velocity over seconds very precisely; it cannot give the level (initial
+velocity), the gravity direction or the accelerometer bias. The network gives the level but is noisy per window.
+Per chunk of consecutive windows we fit the few unknowns of the IMU model to the network's predictions by least
+squares and return the IMU-consistent window means ("proposal"). Every trajectory gets the same treatment; how far
+to move toward a proposal is decided from the fit residual (see blend), never from a platform label.
+
+Body law (sensor in body axes; gyro integrated from the chunk start, R_t = body(t) -> frame(0)):
+    v_b(t) = R_t^T (V0 + A(t) - B(t) b_a + G t),   A(t) = int_0^t R f,  B(t) = int_0^t R
+unknowns V0 (velocity at chunk start, frame 0), b_a (accel bias, body), G (gravity + residual, frame 0): linear.
+"""
+
+import numpy as np
+
+from timu.data import FS, WIN
+from timu.integration import _cumprod_quat, quat_exp, quat_to_R
+
+
+def _body_design(raw: np.ndarray, m: int, dt: float = 1 / FS):
+    """Per-window linear model of the window-mean body velocity: vbar_k = D_k theta + c_k (theta: V0, b_a, G).
+
+    raw: (m*WIN, 6) SI samples of the chunk. Returns D (m, 3, 9) and c (m, 3).
+    """
+    x = raw.astype(np.float64)
+    f, w = x[:, :3], x[:, 3:]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))  # (T,3,3)
+    T = len(x)
+    A = np.cumsum(np.einsum("tij,tj->ti", R, f), axis=0) * dt  # int R f  (T,3)
+    B = np.cumsum(R, axis=0) * dt  # int R  (T,3,3)
+    t = (np.arange(T) + 1) * dt
+    Rt = np.transpose(R, (0, 2, 1))  # R^T
+    c = np.einsum("tij,tj->ti", Rt, A)  # R^T A
+    D = np.concatenate(
+        [Rt, -np.einsum("tij,tjk->tik", Rt, B), Rt * t[:, None, None]], axis=2
+    )  # (T,3,9): [R^T, -R^T B, R^T t]
+    return D.reshape(m, WIN, 3, 9).mean(1), c.reshape(m, WIN, 3).mean(1)
+
+
+def body_fit(raw: np.ndarray, vhat: np.ndarray, bias_sigma: float = 0.05, noise_sigma: float = 0.3):
+    """Least-squares body-law fit of one chunk to network predictions vhat (m, 3).
+
+    Ridge prior on the accel bias (sigma bias_sigma m/s^2 against prediction noise noise_sigma m/s) keeps
+    bias and gravity apart on chunks with little rotation. Returns (proposal (m,3), rms residual).
+    """
+    m = len(vhat)
+    D, c = _body_design(raw, m)
+    Aeq = D.reshape(m * 3, 9)
+    y = (vhat - c).reshape(m * 3)
+    lam = (noise_sigma / bias_sigma) ** 2
+    P = np.zeros((9, 9))
+    P[3:6, 3:6] = np.eye(3) * lam
+    theta = np.linalg.solve(Aeq.T @ Aeq + P + 1e-9 * np.eye(9), Aeq.T @ y)
+    prop = np.einsum("kij,j->ki", D, theta) + c
+    return prop, float(np.sqrt(np.mean(np.sum((prop - vhat) ** 2, axis=1))))
+
+
+def chunked(fit, raw: np.ndarray, vhat: np.ndarray, L: int = 16, stride: int = 4):
+    """Apply a chunk fit over overlapping chunks of L windows; Hann-weighted average of proposals and residuals.
+
+    Returns (proposal (n,3), residual per window (n,)). Trajectories shorter than L are fitted as one chunk.
+    """
+    n = len(vhat)
+    if n < 3:
+        return vhat.copy(), np.full(n, np.inf)
+    Lc = min(L, n)
+    starts = sorted(set(list(range(0, n - Lc + 1, stride)) + [n - Lc]))
+    w = (np.hanning(Lc + 2)[1:-1] + 0.05)[:, None]
+    acc, racc, wsum = np.zeros((n, 3)), np.zeros(n), np.zeros((n, 1))
+    for s in starts:
+        prop, res = fit(raw[s * WIN : (s + Lc) * WIN], vhat[s : s + Lc])
+        acc[s : s + Lc] += prop * w
+        racc[s : s + Lc] += res * w[:, 0]
+        wsum[s : s + Lc] += w
+    return acc / wsum, racc / wsum[:, 0]
+
+
+def body_transitions(raw: np.ndarray, n: int, grav_dir: np.ndarray, dt: float = 1 / FS, g: float = 9.81):
+    """Window-mid to window-mid transitions under the body law: v_{k+1} = Phi_k v_k + u_k.
+
+    raw: (n*WIN, 6) samples; grav_dir: (n*WIN, 3) unit up-direction in the body frame per sample (e.g.
+    timu.integration.gravity_channels[:, :3]). Phi_k = R_{k+1}^T R_k from the gyro; u_k = the gravity-free
+    velocity change between the two mids, expressed in body frame k+1. Returns Phi (n-1,3,3), u (n-1,3).
+    """
+    x = raw.astype(np.float64)
+    f, w = x[:, :3], x[:, 3:]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    a_frame = np.einsum("tij,tj->ti", R, f - g * grav_dir)  # gravity-free acceleration, frame 0
+    C = np.concatenate([np.zeros((1, 3)), np.cumsum(a_frame, axis=0) * dt])  # C[i] = sum_{j<i}
+    mids = np.arange(n) * WIN + WIN // 2
+    Rm = R[mids]
+    Phi = np.einsum("kji,kjl->kil", Rm[1:], Rm[:-1])  # R_{k+1}^T R_k
+    u = np.einsum("kji,kj->ki", Rm[1:], C[mids[1:] + 1] - C[mids[:-1] + 1])
+    return Phi, u
+
+
+def rts_smooth(vhat: np.ndarray, Phi: np.ndarray, u: np.ndarray, sig_meas: float, sig_proc: float):
+    """Linear Kalman filter + RTS smoother over windows: x_{k+1} = Phi_k x_k + u_k + w, z_k = x_k + n.
+
+    Returns (smoothed (n,3), mean normalised innovation squared per dimension; ~1 when the model fits).
+    """
+    n = len(vhat)
+    Rm, Q = np.eye(3) * sig_meas**2, np.eye(3) * sig_proc**2
+    xf, Pf = np.zeros((n, 3)), np.zeros((n, 3, 3))
+    xp, Pp = np.zeros((n, 3)), np.zeros((n, 3, 3))
+    x, P = vhat[0].copy(), Rm.copy()
+    nis = 0.0
+    for k in range(n):
+        if k > 0:
+            x = Phi[k - 1] @ x + u[k - 1]
+            P = Phi[k - 1] @ P @ Phi[k - 1].T + Q
+        xp[k], Pp[k] = x, P
+        S = P + Rm
+        r = vhat[k] - x
+        if k > 0:
+            nis += float(r @ np.linalg.solve(S, r))
+        K = P @ np.linalg.inv(S)
+        x = x + K @ r
+        P = (np.eye(3) - K) @ P
+        xf[k], Pf[k] = x, P
+    xs = xf.copy()
+    for k in range(n - 2, -1, -1):
+        G = Pf[k] @ Phi[k].T @ np.linalg.inv(Pp[k + 1])
+        xs[k] = xf[k] + G @ (xs[k + 1] - xp[k + 1])
+    return xs, nis / max(3 * (n - 1), 1)
+
+
+def gv_transitions(raw: np.ndarray, n: int, dt: float = 1 / FS):
+    """Transitions for the joint velocity + gravity smoother (body law), window mid to window mid.
+
+    In the gyro-integrated frame d(R v)/dt = R f + R g with R g constant, so with Phi_k = R_{k+1}^T R_k and
+    a_k = R_{k+1}^T sum R_t f_t dt (specific force only):  g_{k+1} = Phi_k g_k,  v_{k+1} = Phi_k (v_k + g_k D) + a_k,
+    D = time between mids. g is the gravity vector in the body frame (points down, |g| ~ 9.81).
+    Returns Phi (n-1,3,3), a (n-1,3), D (s).
+    """
+    x = raw.astype(np.float64)
+    f, w = x[:, :3], x[:, 3:]
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    C = np.concatenate([np.zeros((1, 3)), np.cumsum(np.einsum("tij,tj->ti", R, f), axis=0) * dt])
+    mids = np.arange(n) * WIN + WIN // 2
+    Rm = R[mids]
+    Phi = np.einsum("kji,kjl->kil", Rm[1:], Rm[:-1])
+    a = np.einsum("kji,kj->ki", Rm[1:], C[mids[1:] + 1] - C[mids[:-1] + 1])
+    return Phi, a, WIN * dt
+
+
+def gv_smooth(vhat, Phi, a, D, g0, sig_meas, sig_v, sig_g, sig_g0):
+    """Kalman + RTS over state [v (3), g (3)]: network velocity measurements, a weak prior on gravity (g0, e.g.
+    -9.81 x the filtered up-direction at each window mid; sigma sig_g0), process noise sig_v / sig_g per step.
+
+    Returns (smoothed v (n,3), mean NIS per velocity dimension).
+    """
+    n = len(vhat)
+    I3, Z3 = np.eye(3), np.zeros((3, 3))
+    H = np.block([[I3, Z3], [Z3, I3]])  # measure v (network) and g (prior)
+    Rm = np.diag([sig_meas**2] * 3 + [sig_g0**2] * 3)
+    Q = np.diag([sig_v**2] * 3 + [sig_g**2] * 3)
+    xf, Pf, xp, Pp = np.zeros((n, 6)), np.zeros((n, 6, 6)), np.zeros((n, 6)), np.zeros((n, 6, 6))
+    Fs = np.zeros((max(n - 1, 0), 6, 6))
+    x = np.concatenate([vhat[0], g0[0]])
+    P = np.diag([sig_meas**2] * 3 + [sig_g0**2] * 3)
+    nis = 0.0
+    for k in range(n):
+        if k > 0:
+            Fk = np.block([[Phi[k - 1], Phi[k - 1] * D], [Z3, Phi[k - 1]]])
+            Fs[k - 1] = Fk
+            x = Fk @ x + np.concatenate([a[k - 1], np.zeros(3)])
+            P = Fk @ P @ Fk.T + Q
+        xp[k], Pp[k] = x, P
+        z = np.concatenate([vhat[k], g0[k]])
+        S = H @ P @ H.T + Rm
+        r = z - H @ x
+        if k > 0:
+            nis += float(r[:3] @ np.linalg.solve(S[:3, :3], r[:3]))
+        K = P @ H.T @ np.linalg.inv(S)
+        x = x + K @ r
+        P = (np.eye(6) - K @ H) @ P
+        xf[k], Pf[k] = x, P
+    xs = xf.copy()
+    for k in range(n - 2, -1, -1):
+        G = Pf[k] @ Fs[k].T @ np.linalg.inv(Pp[k + 1])
+        xs[k] = xf[k] + G @ (xs[k + 1] - xp[k + 1])
+    return xs[:, :3], nis / max(3 * (n - 1), 1)
