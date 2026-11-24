@@ -65,8 +65,8 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
 ## Workflow
 
 - Env: `uv sync`; run things with `uv run python ...`. Python 3.12, **CPU-only torch** (this
-  machine has no NVIDIA GPU: AMD iGPU, 12 cores, 30 GB RAM). For GPU training use Kaggle Notebooks
-  (free weekly GPU quota).
+  machine has no NVIDIA GPU: AMD iGPU, 12 cores, 30 GB RAM). For GPU training use Modal (below),
+  Kaggle Notebooks as a fallback.
 - Validate on **val** with `timu.metric` (official scorer + our per-window solution table). The val
   numbers are not normalized to all-zeros = 1.0 (the constants are test-set properties); compare runs
   against each other and against the val all-zeros / baseline references from
