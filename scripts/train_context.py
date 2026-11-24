@@ -86,6 +86,15 @@ def parse(argv=None):
     p.add_argument(
         "--no-extras", action="store_true", help="skip TTA / dense-blend / warped-speed evaluation"
     )
+    p.add_argument(
+        "--workers", type=int, default=3, help="background batch-preparation processes (0 = inline)"
+    )
+    p.add_argument(
+        "--eval-every",
+        type=int,
+        default=5,
+        help="score val every k epochs (always the first and the last 10)",
+    )
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
@@ -105,10 +114,12 @@ class Feat:
 def prep_traj(raw, feat):
     """Per-trajectory inputs, computed once: raw IMU (float32), strap-down track, gravity channels."""
     raw = np.asarray(raw, dtype=np.float32)
+    track = StrapdownTrack(raw, world=feat.world) if feat.n_phys else None
     return {
         "raw": raw,
-        "track": StrapdownTrack(raw, world=feat.world) if feat.n_phys else None,
-        "grav": gravity_channels(raw) if feat.grav else None,
+        "track": track,
+        # reuse the track's gyro attitude: one integration per trajectory (or warped chunk) instead of two
+        "grav": gravity_channels(raw, q=None if track is None else track.q) if feat.grav else None,
     }
 
 
@@ -356,6 +367,44 @@ def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header):
     print(f"wrote {out / 'test_submission.csv'}", flush=True)
 
 
+class BatchStream(torch.utils.data.IterableDataset):
+    """Endless training batches; with DataLoader workers they are prepared in parallel while the GPU trains.
+
+    Each worker draws from its own RNG stream (seed, worker id), so runs stay reproducible for a given
+    number of workers. Trajectory arrays are shared with the workers copy-on-write (fork).
+    """
+
+    def __init__(self, trajs, by_platform, a, mean, std, feat, warp):
+        self.args = (trajs, by_platform, a.chunks, a.L, a.shift, mean, std, feat, warp)
+        self.seed = a.seed
+
+    def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        rng = np.random.default_rng([self.seed, 0 if info is None else info.id + 1])
+        trajs, by_platform, B, L, shift, mean, std, feat, warp = self.args
+        while True:
+            yield sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp)
+
+
+def _worker_init(_):
+    torch.set_num_threads(1)  # workers do numpy; keep torch from oversubscribing the cores
+
+
+def batch_loader(stream, workers, pin):
+    if workers <= 0:
+        return iter(stream)
+    loader = torch.utils.data.DataLoader(
+        stream,
+        batch_size=None,
+        num_workers=workers,
+        prefetch_factor=4,
+        pin_memory=pin,
+        persistent_workers=True,
+        worker_init_fn=_worker_init,
+    )
+    return iter(loader)
+
+
 def build_model(a, feat):
     return ContextModel(
         hidden=a.hidden,
@@ -369,7 +418,6 @@ def build_model(a, feat):
 def main():
     a = parse()
     torch.manual_seed(a.seed)
-    rng = np.random.default_rng(a.seed)
     torch.set_num_threads(a.threads)
     out = REPO / "experiments" / a.name
     out.mkdir(parents=True, exist_ok=True)
@@ -420,21 +468,23 @@ def main():
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"{a.name}: {n_params:,} params, {steps} steps/epoch of {a.chunks}x{a.L}, in_ch {feat.in_ch}, "
-        f"n_phys {feat.n_phys}, shift={a.shift}",
+        f"n_phys {feat.n_phys}, shift={a.shift}, workers {a.workers}, "
+        f"{torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu'}",
         flush=True,
     )
 
+    batches = batch_loader(
+        BatchStream(trajs, by_platform, a, mean, std, feat, warp), a.workers, pin=dev.type == "cuda"
+    )
     log, best = [], (np.inf, None)
     for ep in range(1, a.epochs + 1):
         t0 = time.time()
         model.train()
-        tot = 0.0
+        tot = torch.zeros((), device=dev)
         for _ in range(steps):
-            x, y, yd, ph, p, lens = sample_batch(
-                trajs, by_platform, rng, a.chunks, a.L, a.shift, mean, std, feat, warp
-            )
-            x, y, yd, p = x.to(dev), y.to(dev), yd.to(dev), p.to(dev)
-            ph = None if ph is None else ph.to(dev)
+            x, y, yd, ph, p, lens = next(batches)
+            x, y, yd, p = (t.to(dev, non_blocking=True) for t in (x, y, yd, p))
+            ph = None if ph is None else ph.to(dev, non_blocking=True)
             v, logits, dense = model(x, lens, ph)
             mask = torch.arange(a.L, device=dev)[None, :] < lens.to(dev)[:, None]
             loss_v = torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6)[mask].mean()
@@ -456,11 +506,15 @@ def main():
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
-            tot += loss_v.item()
+            tot += loss_v.detach()  # no per-step GPU sync
+        if not (ep == 1 or ep % a.eval_every == 0 or ep > a.epochs - 10):
+            row = {"epoch": ep, "train_ave": tot.item() / steps, "sec": time.time() - t0}
+            log.append(row)
+            continue
         d = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol)
         row = {
             "epoch": ep,
-            "train_ave": tot / steps,
+            "train_ave": tot.item() / steps,
             "val_score": d["score"],
             "val_AVE": d["AVE"],
             "val_ATE20": d["ATE20"],

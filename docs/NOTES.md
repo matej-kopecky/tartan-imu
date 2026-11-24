@@ -82,6 +82,10 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   predict + score 1.5 s/epoch. Without warp (on a T4): batch prep 22 ms (41 %). The GPU mostly waits for numpy.
   Hot spots in batch prep: quaternion integration (quat_mul/_cumprod_quat) for warped chunks, done twice (strap-down
   track + gravity channels), then per-chunk window assembly. L32 doubled the step count vs L64, hence 2x epoch time.
+- **Speed-up (2026-11-24):** batches prepared by 3 background DataLoader workers (`--workers`), one shared gyro
+  integration per (warped) chunk, no per-step GPU sync for the loss, val scored every 5 epochs plus the last 10
+  (`--eval-every`). Same config on the same A10: training-only epoch 8 s -> 2.16 s (now GPU-bound, ~14 ms/step),
+  with val 9.5 -> 3.5 s. A 200-epoch run: ~33 min -> ~8-9 min, ~4x cheaper.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

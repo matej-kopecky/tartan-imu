@@ -110,7 +110,7 @@ _CONJ = np.array([-1.0, -1.0, -1.0, 1.0])
 
 
 def gravity_channels(
-    imu: np.ndarray, dt: float = 1 / FS, win_s: float = 4.0, sigma: float = 1.0
+    imu: np.ndarray, dt: float = 1 / FS, win_s: float = 4.0, sigma: float = 1.0, q: np.ndarray | None = None
 ) -> np.ndarray:
     """Per-sample "down" estimates (N, 6) float32, as extra encoder input channels.
 
@@ -118,11 +118,14 @@ def gravity_channels(
           (weighted by a Gaussian trust exp(-(|f| - g)^2 / 2 sigma^2), so hard accelerations count less) and
           rotated back into the body frame; unit vector. A non-causal complementary filter.
     [3:6] plain low-pass of the accelerometer, unit vector (for world-frame recordings this is ~ e_z).
+    q: the body-law gyro attitude of this same signal if already integrated (StrapdownTrack.q), to reuse it.
     """
     x = np.asarray(imu, dtype=np.float64)
     f, w = x[:, :3], x[:, 3:]
-    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
-    R = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    if q is None:
+        dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt)
+        q = _cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq]))
+    R = quat_to_R(q)
     F = np.einsum("tij,tj->ti", R, f)
     trust = np.exp(-((np.linalg.norm(f, axis=1) - 9.81) ** 2) / (2 * sigma**2))
     k = max(1, int(win_s * FS))
