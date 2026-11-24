@@ -50,6 +50,10 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - **Round B (2026-11-23):** dense sub-step head (`--dense 0.5`) → val 0.2901 (−0.009, beyond noise; drone
   0.602 → 0.571). Strap-down features (`--phys`) → 0.2961 (−0.003, at the noise edge). Next: combine dense +
   phys, longer training (GPU run `gpu_ctx_shift_e60` queued on Kaggle), drift loss retry at ~0.05.
+- **Kaggle GPU runs (2026-11-23/24):** GPU reproduces CPU results (dense 0.2902 vs 0.2901, phys 0.2953 vs
+  0.2961) at 5-6 s/epoch instead of ~55. **Training 60 instead of 25 epochs: val 0.2564 (−0.043)**, the
+  largest single gain so far, mostly drone (platform score 0.602 → 0.488). Undertrained models were the
+  main limit; 7th place trained up to 160 epochs.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
