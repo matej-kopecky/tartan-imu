@@ -12,10 +12,10 @@ import sys
 import tarfile
 from pathlib import Path
 
-RUNS = [
-    ["--name", "gpu_ctx_phys", "--shift", "--phys"],
-    ["--name", "gpu_ctx_dense", "--shift", "--dense", "0.5"],
-    ["--name", "gpu_ctx_shift_e60", "--shift", "--epochs", "60"],
+RUNS = [  # 2026-11-24: dense + shift at 100 epochs, then + trajectory-uniform sampling, then + physics features
+    ["--name", "gpu_dense_e100", "--shift", "--dense", "0.5", "--epochs", "100"],
+    ["--name", "gpu_dense_tu_e100", "--shift", "--dense", "0.5", "--traj-uniform", "--epochs", "100"],
+    ["--name", "gpu_dense_phys_e100", "--shift", "--dense", "0.5", "--phys", "--epochs", "100"],
 ]
 
 WS = Path("/kaggle/working/ws")

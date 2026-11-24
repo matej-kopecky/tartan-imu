@@ -65,10 +65,11 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 |---|---|---|---|---|
 | window_cnn_aux | 0.401 | 0.607 | 0.434 | 115 |
 | ctx_gru_shift | 0.299 | 0.479 | 0.325 | 77 |
+| gpu_ctx_shift_e60 | 0.256 | 0.420 | 0.289 | 63 |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
-Final private LB: #1 0.1234, #10 0.171, median 0.300. Private tracks val (+0.03 both times); public
-sits 0.18-0.21 higher (the fast public drone flights).
+Final private LB: #1 0.1234, #10 0.171, median 0.300. Private tracks val (+0.03 every time so far); public
+sits 0.16-0.21 higher (the fast public drone flights). Final leaderboards saved in data/lb/.
 
 ## Where the score is
 
