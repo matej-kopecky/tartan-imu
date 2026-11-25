@@ -263,3 +263,52 @@ def cal_smooth(vhat, Phi, a, B, D, g0, p):
         G = Pf[k] @ Fs[k].T @ np.linalg.pinv(Pp[k + 1])
         xs[k] = xf[k] + G @ (xs[k + 1] - xp[k + 1])
     return xs[:, :3], nis / max(3 * (n - 1), 1)
+
+
+def _world_design(raw: np.ndarray, m: int, dt: float = 1 / FS, g: float = 9.81):
+    """World law (accel = a_world + g e_z, gyro = diag(1,-1,-1) omega_world) for one chunk of m windows.
+
+    Body velocity v_b(t) = R0^T Q_t^T (V0 + A(t) + d t), Q_t = world-frame rotation since the chunk start (from the
+    un-mirrored gyro, composed on the left), A(t) = int (f - g e_z), R0 = body attitude at the start (unknown).
+    Window mean = R0^T u_k with u_k = M0_k V0 + c_k + Md_k d. Returns M0 (m,3,3), c (m,3), Md (m,3,3).
+    """
+    x = raw.astype(np.float64)
+    f, w = x[:, :3], x[:, 3:] * np.array([1.0, -1.0, -1.0])
+    conj = np.array([-1.0, -1.0, -1.0, 1.0])
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt) * conj
+    Qt = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))  # = Q_t^T
+    T = len(x)
+    A = np.cumsum(f - np.array([0.0, 0.0, g]), axis=0) * dt
+    t = (np.arange(T) + 1) * dt
+    M0 = Qt.reshape(m, WIN, 3, 3).mean(1)
+    c = np.einsum("tij,tj->ti", Qt, A).reshape(m, WIN, 3).mean(1)
+    Md = (Qt * t[:, None, None]).reshape(m, WIN, 3, 3).mean(1)
+    return M0, c, Md
+
+
+def world_fit(
+    raw: np.ndarray, vhat: np.ndarray, drift_sigma: float = 0.05, noise_sigma: float = 0.3, iters: int = 8
+):
+    """Least-squares world-law fit of one chunk: alternate (V0, d) by ridge LS and R0 by orthogonal Procrustes,
+    from four yaw starts; keep the best. Returns (proposal (m,3), rms residual)."""
+    m = len(vhat)
+    M0, c, Md = _world_design(raw, m)
+    Aeq = np.concatenate([M0, Md], axis=2).reshape(m * 3, 6)
+    lam = (noise_sigma / drift_sigma) ** 2
+    Preg = np.diag([0.0, 0.0, 0.0, lam, lam, lam])
+    best = (np.inf, vhat.copy())
+    for yaw in (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi):
+        cy, sy = np.cos(yaw), np.sin(yaw)
+        R0 = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        for _ in range(iters):
+            y = (vhat @ R0.T - c).reshape(m * 3)  # R0 vhat_k = u_k
+            theta = np.linalg.solve(Aeq.T @ Aeq + Preg + 1e-9 * np.eye(6), Aeq.T @ y)
+            u = np.einsum("kij,j->ki", M0, theta[:3]) + c + np.einsum("kij,j->ki", Md, theta[3:])
+            U, _, Vt = np.linalg.svd(u.T @ vhat)  # R0^T = argmin sum |vhat_k - R0^T u_k|^2
+            D = np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))])
+            R0 = U @ D @ Vt  # rows/cols: vhat ~ u @ R0  <=> vhat_k = R0^T u_k
+        prop = u @ R0
+        res = float(np.sqrt(np.mean(np.sum((prop - vhat) ** 2, axis=1))))
+        if res < best[0]:
+            best = (res, prop)
+    return best[1], best[0]

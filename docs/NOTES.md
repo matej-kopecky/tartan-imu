@@ -105,6 +105,14 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - **Network improvements (2026-11-24, base w_b 0.1941):** 4 sub-second tokens per second into the GRU 0.1845
   (−0.010, real); FiLM chunk conditioning 0.1915 (borderline); both 0.1839 (best); wide encoder from scratch
   0.1947 (no gain); 400 epochs 0.1867 (−0.007). Batch ~$2.4 ($19.14 of $30 used in Nov).
+- **Physics readout works (2026-11-25, `scripts/physics_readout.py`):** the earlier attempts skipped what made 6th
+  place's version work. Per 16-s chunk, a body-law fit AND a world-law fit (start velocity, drift, start attitude via
+  alternating LS + Procrustes; `timu.physics.world_fit`) are fitted to the network's predictions; a small learned
+  gate mixes {network, world fit} per window from fit residuals, how far the fit moves the prediction, gyro noise
+  level and recording-level medians — no platform labels, one rule for all recordings. Fitted on the train-only
+  model's val predictions (3-fold OOF val 0.1748 -> 0.1722; drone 0.328 -> 0.316, car/human unchanged), applied
+  to the train+val model's test predictions: private 0.172 -> **0.164** (rank 8), public 0.285 -> 0.273.
+  The world fit is the useful part (room-axis drones); the body fit and an uncontrolled 5-parameter mix hurt human.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
@@ -121,7 +129,8 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | modal_all_e200 | 0.218 | 0.378 | 0.255 | 49 |
 | modal_all_tv_e200 (train+val) | (0.086, trained on val) | 0.359 | 0.237 | 38 |
 | w_b_tv (train+val; train-only twin w_b val 0.194) | — | 0.317 | 0.192 | 18 |
-| c_ft_e400_tv (train+val; twin c_ft_e400 val 0.175) | — | 0.285 | **0.172** | **11** |
+| c_ft_e400_tv (train+val; twin c_ft_e400 val 0.175) | — | 0.285 | 0.172 | 11 |
+| c_ft_e400_tv + physics readout | (OOF 0.1722) | 0.273 | **0.164** | **8** |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
 Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then
