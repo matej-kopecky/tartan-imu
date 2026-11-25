@@ -77,6 +77,15 @@ def parse(argv=None):
     p.add_argument(
         "--warp-platforms", default="drone", help="comma-separated platforms eligible for time warp"
     )
+    p.add_argument(
+        "--mirror-p",
+        type=float,
+        default=0.0,
+        help="probability to rotate a chunk 180 deg about body z (0 = off)",
+    )
+    p.add_argument(
+        "--mirror-platforms", default="car,dog", help="platforms eligible for the 180 deg rotation"
+    )
     p.add_argument("--tokens", type=int, default=1, help="sub-second tokens per window fed to the GRU")
     p.add_argument("--film", action="store_true", help="chunk-embedding FiLM conditioning of the GRU output")
     p.add_argument(
@@ -173,8 +182,15 @@ def warped_chunk(t, rng, L, wmin, wmax, feat):
     return prep_traj(imu[: m * WIN], feat), vel[: m * WIN], m
 
 
-def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=None):
-    """warp: None or (p, wmin, wmax); applies to trajectories loaded with quat/frame (see load_train_trajs)."""
+MIRROR = np.array(
+    [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0], np.float32
+)  # 180 deg about body z: x, y flip (acc, gyro)
+
+
+def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=None, mirror=None):
+    """warp: None or (p, wmin, wmax); applies to trajectories loaded with quat/frame (see load_train_trajs).
+    mirror: None or (p, platform indices): the chunk is rotated 180 deg about the body z axis (exact for body-frame
+    sensors: accel, gyro and velocity x/y change sign); features are recomputed on the rotated signal."""
     x = np.zeros((B, L, feat.in_ch, WIN), np.float32)
     y = np.zeros((B, L, 3), np.float32)
     yd = np.zeros((B, L, N_SUB, 3), np.float32)
@@ -194,8 +210,12 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=Non
             n = (len(t["raw"]) - off) // WIN
             m = min(L, n)
             a = off + int(rng.integers(n - m + 1)) * WIN
-            xi, ph = windows(t, a, m, mean, std)
             vb = t["vb"][a : a + m * WIN]
+            if mirror and t["p"] in mirror[1] and rng.random() < mirror[0]:
+                xi, ph = windows(prep_traj(t["raw"][a : a + m * WIN] * MIRROR, feat), 0, m, mean, std)
+                vb = vb * MIRROR[:3]
+            else:
+                xi, ph = windows(t, a, m, mean, std)
         x[i, :m], y[i, :m] = xi, vb.reshape(m, WIN, 3).mean(1)
         yd[i, :m] = vb.reshape(m, N_SUB, WIN // N_SUB, 3).mean(2)
         if ph is not None:
@@ -388,16 +408,16 @@ class BatchStream(torch.utils.data.IterableDataset):
     number of workers. Trajectory arrays are shared with the workers copy-on-write (fork).
     """
 
-    def __init__(self, trajs, by_platform, a, mean, std, feat, warp):
-        self.args = (trajs, by_platform, a.chunks, a.L, a.shift, mean, std, feat, warp)
+    def __init__(self, trajs, by_platform, a, mean, std, feat, warp, mirror=None):
+        self.args = (trajs, by_platform, a.chunks, a.L, a.shift, mean, std, feat, warp, mirror)
         self.seed = a.seed
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
         rng = np.random.default_rng([self.seed, 0 if info is None else info.id + 1])
-        trajs, by_platform, B, L, shift, mean, std, feat, warp = self.args
+        trajs, by_platform, B, L, shift, mean, std, feat, warp, mirror = self.args
         while True:
-            yield sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp)
+            yield sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp, mirror)
 
 
 def _worker_init(_):
@@ -468,6 +488,8 @@ def main():
     warp_platforms = tuple(a.warp_platforms.split(",")) if a.warp_p > 0 else ()
     trajs = load_train_trajs(feat, ("train", "val") if a.train_on_val else ("train",), warp_platforms)
     warp = (a.warp_p, a.warp_min, a.warp_max) if a.warp_p > 0 else None
+    mirror_ids = tuple(PLATFORMS.index(q) for q in a.mirror_platforms.split(","))
+    mirror = (a.mirror_p, mirror_ids) if a.mirror_p > 0 else None
     by_platform = []
     for p in range(4):
         ids = [i for i, t in enumerate(trajs) if t["p"] == p]
@@ -493,7 +515,7 @@ def main():
     )
 
     batches = batch_loader(
-        BatchStream(trajs, by_platform, a, mean, std, feat, warp), a.workers, pin=dev.type == "cuda"
+        BatchStream(trajs, by_platform, a, mean, std, feat, warp, mirror), a.workers, pin=dev.type == "cuda"
     )
     log, best = [], (np.inf, None)
     for ep in range(1, a.epochs + 1):
