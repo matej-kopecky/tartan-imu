@@ -94,6 +94,11 @@ def parse(argv=None):
         default=1,
         help="encoder channel multiplier (!= 1: encoder trained from scratch)",
     )
+    p.add_argument(
+        "--seq", choices=("gru", "transformer"), default="gru", help="sequence model over the tokens"
+    )
+    p.add_argument("--seq-layers", type=int, default=2, help="GRU / transformer layers")
+    p.add_argument("--heads", type=int, default=8, help="transformer attention heads")
     p.add_argument("--hidden", type=int, default=128, help="GRU hidden size (per direction)")
     p.add_argument(
         "--train-on-val",
@@ -520,6 +525,9 @@ def build_model(a, feat):
         in_ch=feat.in_ch,
         tokens=getattr(a, "tokens", 1),
         film=getattr(a, "film", False),
+        seq=getattr(a, "seq", "gru"),
+        layers=getattr(a, "seq_layers", 2),
+        heads=getattr(a, "heads", 8),
     )
 
 

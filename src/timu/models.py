@@ -67,6 +67,50 @@ class WindowModel(nn.Module):
         return self.head(f), self.platform_head(f)
 
 
+class AlibiEncoder(nn.Module):
+    """Bidirectional pre-norm transformer encoder with ALiBi position bias (no position table, so it works on
+    sequences longer than seen in training) and key-padding masks instead of packing (fixed shapes)."""
+
+    def __init__(self, d: int, layers: int, heads: int, ff_mult: int = 2, dropout: float = 0.1):
+        super().__init__()
+        self.heads = heads
+        slopes = torch.tensor([2.0 ** (-8.0 * (i + 1) / heads) for i in range(heads)])
+        self.register_buffer("slopes", slopes, persistent=False)
+        self.layers = nn.ModuleList(
+            nn.ModuleDict(
+                {
+                    "ln1": nn.LayerNorm(d),
+                    "qkv": nn.Linear(d, 3 * d),
+                    "out": nn.Linear(d, d),
+                    "ln2": nn.LayerNorm(d),
+                    "ff": nn.Sequential(nn.Linear(d, ff_mult * d), nn.GELU(), nn.Linear(ff_mult * d, d)),
+                }
+            )
+            for _ in range(layers)
+        )
+        self.drop = nn.Dropout(dropout)
+        self.p_drop = dropout
+        self.ln_out = nn.LayerNorm(d)
+
+    def forward(self, x, lengths=None):  # x (B, T, d); lengths (B,) valid tokens (padding at the end)
+        B, T, d = x.shape
+        H = self.heads
+        pos = torch.arange(T, device=x.device)
+        bias = -self.slopes[:, None, None] * (pos[None, :, None] - pos[None, None, :]).abs()  # (H, T, T)
+        bias = bias.to(x.dtype)[None].expand(B, -1, -1, -1)
+        if lengths is not None:
+            pad = pos[None, :] >= lengths.to(x.device)[:, None]  # (B, T) padded keys
+            bias = bias.masked_fill(pad[:, None, None, :], float("-inf"))
+        for lyr in self.layers:
+            q, k, v = lyr["qkv"](lyr["ln1"](x)).view(B, T, 3, H, d // H).permute(2, 0, 3, 1, 4)
+            att = nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=bias, dropout_p=self.p_drop if self.training else 0.0
+            )
+            x = x + self.drop(lyr["out"](att.transpose(1, 2).reshape(B, T, d)))
+            x = x + self.drop(lyr["ff"](lyr["ln2"](x)))
+        return self.ln_out(x)
+
+
 class ContextModel(nn.Module):
     """Window encoder per second + bidirectional GRU over a chunk of consecutive seconds.
 
@@ -95,20 +139,27 @@ class ContextModel(nn.Module):
         in_ch: int = 6,
         tokens: int = 1,
         film: bool = False,
+        seq: str = "gru",
+        heads: int = 8,
     ):
         super().__init__()
         self.n_phys, self.n_sub, self.in_ch, self.tokens, self.film = n_phys, n_sub, in_ch, tokens, film
+        self.seq = seq
         self.encoder = WindowEncoder(channels, in_ch)
         d, c = self.encoder.out_dim, channels[-1]
+        d_in = hidden if seq == "gru" else 2 * hidden  # the transformer works at the GRU's output width
         if tokens > 1:
             self.phase = nn.Parameter(torch.zeros(tokens, c))
-            self.proj_tok = nn.Sequential(nn.Linear(c + n_phys, hidden), nn.LayerNorm(hidden), nn.SiLU())
+            self.proj_tok = nn.Sequential(nn.Linear(c + n_phys, d_in), nn.LayerNorm(d_in), nn.SiLU())
             self.tok_pool = nn.Linear(2 * hidden, 1)
         else:
-            self.proj = nn.Sequential(nn.Linear(d + n_phys, hidden), nn.LayerNorm(hidden), nn.SiLU())
-        self.gru = nn.GRU(
-            hidden, hidden, num_layers=layers, batch_first=True, bidirectional=True, dropout=dropout
-        )
+            self.proj = nn.Sequential(nn.Linear(d + n_phys, d_in), nn.LayerNorm(d_in), nn.SiLU())
+        if seq == "gru":
+            self.gru = nn.GRU(
+                hidden, hidden, num_layers=layers, batch_first=True, bidirectional=True, dropout=dropout
+            )
+        else:
+            self.attn = AlibiEncoder(2 * hidden, layers, heads, dropout=dropout)
         self.head = nn.Sequential(nn.Linear(2 * hidden + d + n_phys, hidden), nn.SiLU(), nn.Linear(hidden, 3))
         self.platform_head = nn.Linear(2 * hidden, n_platforms)
         if n_sub:
@@ -141,6 +192,8 @@ class ContextModel(nn.Module):
         return f, sub, tok
 
     def _gru(self, h, lengths):
+        if self.seq != "gru":
+            return self.attn(h, None if lengths is None or int(lengths.min()) >= h.shape[1] else lengths)
         if lengths is not None and int(lengths.min()) < h.shape[1]:
             packed = nn.utils.rnn.pack_padded_sequence(
                 h, lengths.cpu(), batch_first=True, enforce_sorted=False
