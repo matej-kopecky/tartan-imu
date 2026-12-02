@@ -5,10 +5,29 @@ the per-window token encoder of a later trajectory-context model.
 WindowModel: WindowEncoder + MLP head -> body-frame velocity (B, 3), plus optional platform logits.
 """
 
+import functools
 import itertools
 
 import torch
 from torch import nn
+
+
+def adaptive_mean(h, k: int):
+    """(N, C, T) -> (N, k, C): the same bins as adaptive_avg_pool1d, as one matmul.
+
+    adaptive_avg_pool1d's backward pass is a slow scatter kernel (~9 % of the context model's GPU step at 64
+    chunks); a fixed (T, k) averaging matrix gives the same values with a matmul forward and backward.
+    """
+    return torch.matmul(h, _mean_matrix(h.shape[-1], k, h.device, h.dtype)).transpose(1, 2)
+
+
+@functools.cache
+def _mean_matrix(t: int, k: int, device, dtype):
+    w = torch.zeros(t, k, dtype=torch.float64)
+    for i in range(k):
+        a, b = (i * t) // k, -((-(i + 1) * t) // k)  # floor(i*t/k), ceil((i+1)*t/k)
+        w[a:b, i] = 1.0 / (b - a)
+    return w.to(device=device, dtype=dtype)
 
 
 class ResBlock1d(nn.Module):
@@ -187,15 +206,9 @@ class ContextModel(nn.Module):
         f = self.encoder.pool(h).view(B, L, -1)
         sub = tok = None
         if with_sub and self.n_sub:
-            sub = (
-                nn.functional.adaptive_avg_pool1d(h, self.n_sub).transpose(1, 2).reshape(B, L, self.n_sub, -1)
-            )
+            sub = adaptive_mean(h, self.n_sub).reshape(B, L, self.n_sub, -1)
         if self.tokens > 1:
-            tok = (
-                nn.functional.adaptive_avg_pool1d(h, self.tokens)
-                .transpose(1, 2)
-                .reshape(B, L, self.tokens, -1)
-            )
+            tok = adaptive_mean(h, self.tokens).reshape(B, L, self.tokens, -1)
         return f, sub, tok
 
     def _gru(self, h, lengths):

@@ -43,18 +43,19 @@ DEFAULT_RUNS = [
 
 
 @app.function(
-    gpu=["A10G", "L4"],
+    gpu=os.environ.get("TIMU_GPU", "A10G,L4").split(","),  # TIMU_GPU=A10G: no L4 fallback (timing runs)
     image=image,
     volumes={"/data": vol},
     timeout=6 * 3600,
-    cpu=int(os.environ.get("TIMU_CPU", "4")),
+    cpu=int(os.environ.get("TIMU_CPU", "8")),  # 8 cores: 7 batch workers keep up with 64-chunk steps
     memory=int(os.environ.get("TIMU_MEM", "16384")),
 )
-def train(group: str, script: str = "train_context.py"):
+def train(group: str, script: str = "train_context.py", cpus: int = 8):
     """Run one or more `name:args` configs (separated by |) concurrently on this container's GPU.
 
     Each run's experiments/<name>/ is copied to the Volume. The first run starts alone and the others start once it
     has finished preparing the data, so they reuse its prepared-data cache ($TIMU_CACHE on the Volume).
+    Runs without --workers get (cpus / group size) - 1 batch workers.
     """
     import os
     import shutil
@@ -84,6 +85,8 @@ def train(group: str, script: str = "train_context.py"):
             "cuda",
             *args.split(),
         ]
+        if "--workers" not in cmd:
+            cmd += ["--workers", str(max(1, cpus // len(members) - 1))]
         with open(f"{out}/stdout.txt", "w") as fh:
             p = subprocess.Popen(
                 cmd, cwd=WS, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
@@ -121,6 +124,7 @@ def main(runs: str = "", script: str = "train_context.py", group_size: int = 1):
     """--runs "name:args;name:args;..."; --group-size k runs k configs at a time on one GPU (set TIMU_CPU accordingly)."""
     configs = [r for r in (runs.split(";") if runs else DEFAULT_RUNS) if r.strip()]
     groups = ["|".join(configs[i : i + group_size]) for i in range(0, len(configs), group_size)]
-    for results in train.starmap([(g, script) for g in groups]):
+    cpus = int(os.environ.get("TIMU_CPU", "8"))
+    for results in train.starmap([(g, script, cpus) for g in groups]):
         for name, rc, report in results:
             print(f"== {name} exit {rc}\n{report}", flush=True)

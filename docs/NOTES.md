@@ -144,8 +144,15 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   ~20 % faster per exploratory 600-epoch run (~22 min). Two runs sharing one A10G (`--group-size 2`, `TIMU_CPU=8`):
   3.0 s/epoch each vs 1.97 alone -> 1.31x throughput, ~13 % cheaper per run but 1.5x slower each: not the default.
 - **64 chunks per batch (2026-12-02):** lr 2e-3 -> val 0.1704, lr 2.8e-3 -> **0.1684** (last-5 0.1697), vs 0.1706 at
-  32 chunks. Epoch 1.95 -> 1.64 s (41 ms/step: the GPU is saturated, so bigger batches stop paying here). New standard:
-  `--chunks 64 --lr 2.8e-3`, 600 epochs in ~18 min.
+  32 chunks. Epoch 1.95 -> 1.64 s (41 ms/step). New standard: `--chunks 64 --lr 2.8e-3`, 600 epochs in ~18 min.
+- **Cheaper GRUs and the 64-chunk bottleneck (2026-12-02):** 1-layer GRU val 0.1816, sub-second tokens mixed per
+  second before the GRU (`--token-mix concat`, 32 instead of 128 recurrent steps) 0.1782, both 0.1874, vs 0.1684 —
+  all worse and none faster (1.63-1.66 s/epoch). Reason (bench at 64 chunks): with 4 cores the 3 workers build a
+  batch every 43 ms while the GPU step needs 33 ms, so the runs were CPU-bound, not GPU-bound. 8 cores / 7 workers:
+  18 ms per batch -> 1.41 s/epoch, 16 min per 600 epochs (val 0.1706, same within noise), about the same cost per run
+  (+4 cores is ~13 % of the hourly price). Now the Modal default (`TIMU_CPU=8`, workers = cores - 1). GPU profile
+  (bf16): GRU fwd+bwd 34 % of kernel time, convs ~21 %, BatchNorm bwd 9 %, adaptive_avg_pool1d bwd 9 % (now a
+  matmul, `models.adaptive_mean`); kernels add up to ~24 ms of the 34 ms step, the rest is launch gaps.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
