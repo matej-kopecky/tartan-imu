@@ -130,6 +130,14 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   (train-only logistic model, fixed 0.5 cutoff) — a per-recording selection of a fixed physics operator, not a
   trained expert and no platform label, but close to the routing our rules discourage. The fully shared variant
   (drag fits as extra proposals in the one learned gate) scored worse on val (0.1660-0.1670 OOF vs 0.1626).
+- **A10G optimisation (2026-12-02, `scripts/bench_context.py`):** per step fp32 21.4 ms GPU, TF32 17.0, bf16 19.6,
+  fp16 20.2 (mixed precision does not help: the GRU — ~63 % of GPU time — is latency-bound, ~400 tiny sequential
+  kernels per step). Losses now use masked means (no device-to-host syncs). 8 CPUs vs 4: +5 % for +15 % cost, no.
+  Defaults now TF32 + cuDNN autotune + fused AdamW; standard recipe uses `--chunks 32 --lr 1.4e-3`: 600 epochs in
+  23 min (was 62 on T4/no opts) at equal accuracy (val 0.1706 / 0.1698 at 16 chunks vs 0.1723).
+  Transformer instead of the GRU (ALiBi, 3 layers): 1.5x faster GPU step but val 0.191 (0.184 with 32-s inference
+  chunks) vs 0.170 — worse on drone and car; only ~10 % faster end-to-end once the CPU pipeline limits. Keep GRU.
+  Next speed lever if needed: build batches on the GPU (the CPU pipeline delivers a batch every 12.6 ms).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
