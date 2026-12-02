@@ -17,6 +17,8 @@ Fetch results into experiments/:
     modal volume get timu-data experiments/<run> experiments/
 """
 
+import os
+
 import modal
 
 app = modal.App("tartan-imu")
@@ -40,7 +42,12 @@ DEFAULT_RUNS = [
 
 
 @app.function(
-    gpu=["L4", "A10G", "T4"], image=image, volumes={"/data": vol}, timeout=4 * 3600, cpu=4, memory=16384
+    gpu=["A10G", "L4"],
+    image=image,
+    volumes={"/data": vol},
+    timeout=4 * 3600,
+    cpu=int(os.environ.get("TIMU_CPU", "4")),
+    memory=16384,
 )
 def train(name: str, args: str, script: str = "train_context.py"):
     """Run scripts/<script> once (default train_context.py); copy experiments/<name>/ to the Volume."""

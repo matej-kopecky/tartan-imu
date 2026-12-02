@@ -1,7 +1,9 @@
+# ruff: noqa: I001  -- import order matters: rotor_drag_probe puts 6th place's vendored code on sys.path
 import numpy as np
 from rotor_drag_probe import root
 from replay_frozen_body_v4b_20260912 import CFG_HYB, Smoother
 from timu.data import load_traj
+
 
 def raw_only_variant(idx, pred, oof, score):
     signal = np.load(root / "build/rotor_drag_imu_signal.npz")

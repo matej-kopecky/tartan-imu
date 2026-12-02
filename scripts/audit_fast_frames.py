@@ -1,4 +1,5 @@
 """Train/val-only audit of frame labels and the existing raw-IMU switch."""
+
 import json
 import sys
 from pathlib import Path
@@ -13,17 +14,22 @@ from scipy.special import expit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "external/winners/06-thisray/vendor/scripts"))
 from replay_frozen_body_v4b_20260912 import family_statistics
+
 from timu.augment import classify_frame
 from timu.data import iter_trajs
 
 LOWPASS = butter(3, 3, fs=200, output="sos")
-MIRROR = np.array([1., -1., -1.])
+MIRROR = np.array([1.0, -1.0, -1.0])
 
 
 def min_rmse(raw, predicted, margin):
     n = len(raw)
     return min(
-        np.sqrt(np.mean(np.sum((raw[margin:n - margin] - predicted[margin + lag:n - margin + lag]) ** 2, axis=1)))
+        np.sqrt(
+            np.mean(
+                np.sum((raw[margin : n - margin] - predicted[margin + lag : n - margin + lag]) ** 2, axis=1)
+            )
+        )
         for lag in range(-20, 21, 2)
     )
 
@@ -38,7 +44,7 @@ def frame_motion(data, original):
     gyro_world = min_rmse(gyro, orientation[:-1].apply(body_rate) * MIRROR, 20)
 
     velocity = orientation.apply(data["vel_body"])
-    world_force = savgol_filter(velocity, 41, 2, deriv=1, delta=.005, axis=0) + [0., 0., 9.81]
+    world_force = savgol_filter(velocity, 41, 2, deriv=1, delta=0.005, axis=0) + [0.0, 0.0, 9.81]
     body_force = orientation.inv().apply(world_force)
     accel = sosfiltfilt(LOWPASS, imu[:, :3], axis=0)
     accel_body = min_rmse(accel, sosfiltfilt(LOWPASS, body_force, axis=0), 60)
@@ -64,9 +70,9 @@ def predictions(training, held, label):
 
     def loss(coef):
         logits = x @ coef
-        objective = np.mean(np.logaddexp(0., logits) - logits * target) + .001 * (coef[1:] @ coef[1:])
+        objective = np.mean(np.logaddexp(0.0, logits) - logits * target) + 0.001 * (coef[1:] @ coef[1:])
         grad = (expit(logits) - target) @ x / len(x)
-        grad[1:] += .002 * coef[1:]
+        grad[1:] += 0.002 * coef[1:]
         return objective, grad
 
     result = minimize(loss, np.zeros(x.shape[1]), jac=True, method="BFGS")
@@ -98,9 +104,11 @@ def main():
     for name, held in (("fast holdout", fast), ("official validation", val)):
         true = held["new_body"].to_numpy()
         for label in ("old_body", "new_body"):
-            flagged = predictions(train, held, label) >= .5
-            print(f"{name}, {label}: {sum(flagged & true)}/{sum(true)} body recordings selected, "
-                  f"{sum(flagged & ~true)}/{sum(~true)} other recordings selected")
+            flagged = predictions(train, held, label) >= 0.5
+            print(
+                f"{name}, {label}: {sum(flagged & true)}/{sum(true)} body recordings selected, "
+                f"{sum(flagged & ~true)}/{sum(~true)} other recordings selected"
+            )
     frame.to_csv(ROOT / "build/fast_flight_frame_audit.csv", index=False)
 
 

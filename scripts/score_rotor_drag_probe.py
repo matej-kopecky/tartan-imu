@@ -1,4 +1,5 @@
 """Score the standard OOF readout and diagnostic oracle replacements on val."""
+
 import sys
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pandas as pd
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "scripts"))
 from physics_readout import fit_gate, proposals, rec_features, window_weights
+
 from timu.metric import load_solution, score_detailed
 
 axes = ["vx", "vy", "vz"]
@@ -28,14 +30,21 @@ for k in range(3):
     gate = fit_gate(features[train], candidates[train], truth[train], weights[train])
     oof[holdout], _ = gate(features[holdout], candidates[holdout])
 
+
 def score(label, v, body_trajectories):
     submission = pd.DataFrame(v, columns=axes).assign(window_id=idx["window_id"])
     result = score_detailed(submission, solution)
     by_traj = pd.DataFrame({"traj": idx["traj_id"], "error": np.linalg.norm(v - truth, axis=1)})
     body_ave = by_traj.loc[by_traj["traj"].isin(body_trajectories)].groupby("traj")["error"].mean().mean()
-    print(f"{label:40s} {result['score']:.5f}  drone {result['per_platform'].loc['drone', 'score']:.5f}  body drone AVE {body_ave:.4f}")
+    print(
+        f"{label:40s} {result['score']:.5f}  drone {result['per_platform'].loc['drone', 'score']:.5f}  body drone AVE {body_ave:.4f}"
+    )
 
-with np.load(root / "build/rotor_drag_val_hybrid.npz") as hybrid, np.load(root / "build/rotor_drag_val_full.npz") as full:
+
+with (
+    np.load(root / "build/rotor_drag_val_hybrid.npz") as hybrid,
+    np.load(root / "build/rotor_drag_val_full.npz") as full,
+):
     score("network", pred, hybrid.files)
     score("current OOF readout", oof, hybrid.files)
     for label, proposal in [("drag fit", hybrid), ("full replay", full)]:
@@ -48,4 +57,5 @@ with np.load(root / "build/rotor_drag_val_hybrid.npz") as hybrid, np.load(root /
 
 # Use probabilities from train only and the fixed default classification cutoff.
 from replay_setup import raw_only_variant
+
 raw_only_variant(idx, pred, oof, score)

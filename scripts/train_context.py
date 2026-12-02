@@ -112,6 +112,16 @@ def parse(argv=None):
         default=5,
         help="score val every k epochs (always the first and the last 10)",
     )
+    p.add_argument(
+        "--amp", choices=("off", "bf16", "fp16"), default="off", help="autocast precision for the model"
+    )
+    p.add_argument(
+        "--tf32", action="store_true", help="allow TF32 tensor-core math for matmul/cuDNN (Ampere+)"
+    )
+    p.add_argument("--cudnn-benchmark", action="store_true", help="let cuDNN autotune conv/RNN algorithms")
+    p.add_argument(
+        "--fused-adam", action="store_true", help="fused AdamW kernel (CUDA): fewer optimizer launches"
+    )
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
@@ -272,7 +282,8 @@ def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
     )
     w = (np.hanning(Lc + 2)[1:-1] + 0.1).astype(np.float32)[:, None]
     acc, accd, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
-    vd = dense.mean(2).cpu().numpy() if dense is not None else None
+    v = v.float()
+    vd = dense.float().mean(2).cpu().numpy() if dense is not None else None
     for j, s in enumerate(starts):
         acc[s : s + Lc] += v[j].cpu().numpy() * w
         if vd is not None:
@@ -439,6 +450,65 @@ def batch_loader(stream, workers, pin):
     return iter(loader)
 
 
+def _masked_mean(x, m):
+    """Mean of x over valid (B, L) positions without boolean indexing (no device-to-host sync)."""
+    m = m.to(x.dtype)
+    while m.dim() < x.dim():
+        m = m[..., None]
+    return (x * m).sum() / (m.expand_as(x).sum()).clamp(min=1)
+
+
+def train_step(model, opt, batch, a, dev, amp_dtype=None, scaler=None):
+    """One optimisation step; returns the detached per-window velocity loss. Losses are computed in fp32."""
+    x, y, yd, ph, p, lens = batch
+    x, y, yd, p = (t.to(dev, non_blocking=True) for t in (x, y, yd, p))
+    ph = None if ph is None else ph.to(dev, non_blocking=True)
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None and dev.type == "cuda"):
+        v, logits, dense = model(x, lens, ph)
+    v = v.float()
+    L = v.shape[1]
+    mask = torch.arange(L, device=dev)[None, :] < lens.to(dev, non_blocking=True)[:, None]
+    loss_v = _masked_mean(torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6), mask)
+    loss = loss_v
+    if a.aux:
+        ce = F.cross_entropy(
+            logits.float().reshape(-1, logits.shape[-1]), p.repeat_interleave(L), reduction="none"
+        )
+        loss = loss + a.aux * _masked_mean(ce.view(-1, L), mask)
+        if model.film:
+            loss = loss + a.aux * F.cross_entropy(model.last_chunk_logits.float(), p)
+    if a.dense:
+        loss = loss + a.dense * _masked_mean(torch.sqrt(((dense.float() - yd) ** 2).sum(-1) + 1e-6), mask)
+    if a.drift:
+        cum = torch.cumsum((v - y) * mask[..., None], dim=1)
+        t = torch.arange(1, L + 1, dtype=v.dtype, device=dev)
+        loss = loss + a.drift * _masked_mean(
+            torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :], mask
+        )
+    opt.zero_grad(set_to_none=True)
+    if scaler is not None:
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+    else:
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+    return loss_v.detach()
+
+
+def setup_backends(a):
+    """Precision / autotuning switches; returns (autocast dtype or None, GradScaler or None)."""
+    torch.backends.cuda.matmul.allow_tf32 = bool(a.tf32)
+    torch.backends.cudnn.allow_tf32 = bool(a.tf32)
+    torch.backends.cudnn.benchmark = bool(a.cudnn_benchmark)
+    amp = {"off": None, "bf16": torch.bfloat16, "fp16": torch.float16}[a.amp]
+    scaler = torch.amp.GradScaler("cuda") if a.amp == "fp16" else None
+    return amp, scaler
+
+
 def build_model(a, feat):
     w = getattr(a, "enc_width", 1)
     return ContextModel(
@@ -453,6 +523,31 @@ def build_model(a, feat):
     )
 
 
+def init_model(a, feat):
+    """Build the model and take the encoder + normalisation from --init (if given). Returns (model, mean, std)."""
+    model = build_model(a, feat)
+    if a.init:
+        init = REPO / a.init
+        norm = np.load(init / "norm.npz")
+        mean, std = norm["mean"][0], norm["std"][0]
+        if a.enc_width == 1:  # a wider encoder cannot take the small one's weights: it starts fresh
+            sd = {
+                k[len("encoder.") :]: v
+                for k, v in torch.load(init / "best.pt", map_location="cpu").items()
+                if k.startswith("encoder.")
+            }
+            stem = sd["stem.0.weight"]  # (C0, 6, 7): extra input channels start at zero, init unchanged
+            if stem.shape[1] < feat.in_ch:
+                sd["stem.0.weight"] = torch.cat(
+                    [stem, stem.new_zeros(stem.shape[0], feat.in_ch - stem.shape[1], stem.shape[2])], 1
+                )
+            model.encoder.load_state_dict(sd)
+    else:
+        Xtr, _ = load_windows("train")
+        mean, std = Xtr.mean((0, 1)), Xtr.std((0, 1))
+    return model, mean, std
+
+
 def main():
     a = parse()
     torch.manual_seed(a.seed)
@@ -462,30 +557,11 @@ def main():
     (out / "config.json").write_text(json.dumps(vars(a), indent=2))
     feat = Feat(a)
 
-    model = build_model(a, feat)
-    if a.init:
-        init = REPO / a.init
-        norm = np.load(init / "norm.npz")
-        mean, std = norm["mean"][0], norm["std"][0]
-    if a.init and a.enc_width == 1:  # a wider encoder cannot take the small one's weights: it starts fresh
-        sd = {
-            k[len("encoder.") :]: v
-            for k, v in torch.load(init / "best.pt", map_location="cpu").items()
-            if k.startswith("encoder.")
-        }
-        stem = sd["stem.0.weight"]  # (C0, 6, 7): extra input channels start at zero, so the init is unchanged
-        if stem.shape[1] < feat.in_ch:
-            sd["stem.0.weight"] = torch.cat(
-                [stem, stem.new_zeros(stem.shape[0], feat.in_ch - stem.shape[1], stem.shape[2])], 1
-            )
-        model.encoder.load_state_dict(sd)
-    if not a.init:
-        Xtr, _ = load_windows("train")
-        mean, std = Xtr.mean((0, 1)), Xtr.std((0, 1))
-        del Xtr
+    model, mean, std = init_model(a, feat)
     np.savez(out / "norm.npz", mean=mean[None], std=std[None])
 
     warp_platforms = tuple(a.warp_platforms.split(",")) if a.warp_p > 0 else ()
+
     trajs = load_train_trajs(feat, ("train", "val") if a.train_on_val else ("train",), warp_platforms)
     warp = (a.warp_p, a.warp_min, a.warp_max) if a.warp_p > 0 else None
     mirror_ids = tuple(PLATFORMS.index(q) for q in a.mirror_platforms.split(","))
@@ -504,7 +580,10 @@ def main():
 
     dev = torch.device(a.device)
     model.to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
+    amp_dtype, scaler = setup_backends(a)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=a.lr, weight_decay=a.wd, fused=bool(a.fused_adam) and dev.type == "cuda"
+    )
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -523,33 +602,8 @@ def main():
         model.train()
         tot = torch.zeros((), device=dev)
         for _ in range(steps):
-            x, y, yd, ph, p, lens = next(batches)
-            x, y, yd, p = (t.to(dev, non_blocking=True) for t in (x, y, yd, p))
-            ph = None if ph is None else ph.to(dev, non_blocking=True)
-            v, logits, dense = model(x, lens, ph)
-            mask = torch.arange(a.L, device=dev)[None, :] < lens.to(dev)[:, None]
-            loss_v = torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6)[mask].mean()
-            loss = loss_v
-            if a.aux:
-                loss = loss + a.aux * F.cross_entropy(logits[mask], p[:, None].expand(-1, a.L)[mask])
-                if model.film:
-                    loss = loss + a.aux * F.cross_entropy(model.last_chunk_logits, p)
-            if a.dense:
-                loss = loss + a.dense * torch.sqrt(((dense - yd) ** 2).sum(-1) + 1e-6)[mask].mean()
-            if a.drift:
-                # body-frame displacement error accumulated over the chunk; /sqrt(t) keeps late steps from dominating
-                cum = torch.cumsum((v - y) * mask[..., None], dim=1)
-                t = torch.arange(1, a.L + 1, dtype=v.dtype, device=dev)
-                loss = (
-                    loss
-                    + a.drift * (torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :])[mask].mean()
-                )
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            tot += train_step(model, opt, next(batches), a, dev, amp_dtype, scaler)  # no per-step GPU sync
             sched.step()
-            tot += loss_v.detach()  # no per-step GPU sync
         if not (ep == 1 or ep % a.eval_every == 0 or ep > a.epochs - 10):
             row = {"epoch": ep, "train_ave": tot.item() / steps, "sec": time.time() - t0}
             log.append(row)
