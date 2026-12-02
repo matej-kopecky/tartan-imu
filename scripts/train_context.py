@@ -19,8 +19,13 @@ extra.json. `scripts/eval_context.py <run dir>` re-runs final_eval on a saved ru
 """
 
 import argparse
+import hashlib
+import inspect
 import json
+import os
+import pickle
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -114,7 +119,7 @@ def parse(argv=None):
     p.add_argument(
         "--eval-every",
         type=int,
-        default=5,
+        default=10,
         help="score val every k epochs (always the first and the last 10)",
     )
     p.add_argument(
@@ -167,7 +172,53 @@ def windows(d, a, m, mean, std):
     return np.ascontiguousarray(x, dtype=np.float32), ph
 
 
+def _prep_cache(kind: str, feat, extra: str = ""):
+    """Path of a cached preparation result under $TIMU_CACHE (None if unset). The key includes a hash of the code
+    that builds it (feature + augmentation modules and the preparation functions), so code changes rebuild it."""
+    root = os.environ.get("TIMU_CACHE")
+    if not root:
+        return None
+    import timu.augment
+    import timu.integration
+
+    src = b"".join(
+        [
+            Path(timu.integration.__file__).read_bytes(),
+            Path(timu.augment.__file__).read_bytes(),
+            inspect.getsource(prep_traj).encode(),
+            inspect.getsource(_load_train_trajs).encode(),
+            inspect.getsource(_prep_split).encode(),
+        ]
+    )
+    h = hashlib.sha1(src).hexdigest()[:12]
+    return Path(root) / f"{kind}_phys{feat.n_phys}_grav{int(feat.grav)}_{extra}_{h}.pkl"
+
+
+def _cached(path, build):
+    if path is not None and path.exists():
+        t0 = time.time()
+        with open(path, "rb") as fh:
+            obj = pickle.load(fh)
+        print(f"loaded cached {path.name} in {time.time() - t0:.1f} s", flush=True)
+        return obj
+    t0 = time.time()
+    obj = build()
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".tmp{os.getpid()}")
+        with open(tmp, "wb") as fh:
+            pickle.dump(obj, fh, protocol=5)
+        os.replace(tmp, path)  # atomic: concurrent runs never read a half-written file
+        print(f"built and cached {path.name} in {time.time() - t0:.1f} s", flush=True)
+    return obj
+
+
 def load_train_trajs(feat, splits=("train",), warp_platforms=()):
+    key = "-".join(splits) + "_warp-" + "-".join(warp_platforms)
+    return _cached(_prep_cache("trajs", feat, key), lambda: _load_train_trajs(feat, splits, warp_platforms))
+
+
+def _load_train_trajs(feat, splits=("train",), warp_platforms=()):
     trajs = []
     for _, platform, rows, z in (t for split in splits for t in iter_trajs(split)):
         d = prep_traj(z["imu"], feat)
@@ -317,6 +368,12 @@ def predict_offsets(model, d, n, L, mean, std, offsets=TTA_OFFSETS):
 
 
 def prep_split(idx, Xraw, feat):
+    """Cached _prep_split; the split is identified by its first window id and size."""
+    key = f"split{int(idx['window_id'].iloc[0])}-{len(idx)}"
+    return _cached(_prep_cache("split", feat, key), lambda: _prep_split(idx, Xraw, feat))
+
+
+def _prep_split(idx, Xraw, feat):
     """{traj_id: (prepared inputs, window positions)} for a split, from its cached windows."""
     return {
         tid: (prep_traj(Xraw[pos].reshape(-1, 6), feat), pos)

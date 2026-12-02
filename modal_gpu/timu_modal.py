@@ -18,6 +18,7 @@ Fetch results into experiments/:
 """
 
 import os
+from pathlib import Path
 
 import modal
 
@@ -45,52 +46,81 @@ DEFAULT_RUNS = [
     gpu=["A10G", "L4"],
     image=image,
     volumes={"/data": vol},
-    timeout=4 * 3600,
+    timeout=6 * 3600,
     cpu=int(os.environ.get("TIMU_CPU", "4")),
-    memory=16384,
+    memory=int(os.environ.get("TIMU_MEM", "16384")),
 )
-def train(name: str, args: str, script: str = "train_context.py"):
-    """Run scripts/<script> once (default train_context.py); copy experiments/<name>/ to the Volume."""
+def train(group: str, script: str = "train_context.py"):
+    """Run one or more `name:args` configs (separated by |) concurrently on this container's GPU.
+
+    Each run's experiments/<name>/ is copied to the Volume. The first run starts alone and the others start once it
+    has finished preparing the data, so they reuse its prepared-data cache ($TIMU_CACHE on the Volume).
+    """
     import os
     import shutil
     import subprocess
     import sys
+    import threading
+    import time
 
-    env = dict(os.environ, TIMU_DATA="/data/raw", PYTHONPATH=f"{WS}/src")
-    out = f"{WS}/experiments/{name}"
-    os.makedirs(out, exist_ok=True)
-    cmd = [
-        sys.executable,
-        f"scripts/{script}",
-        "--name",
-        name,
-        "--init",
-        "experiments/window_cnn_aux",
-        "--threads",
-        "4",
-        "--device",
-        "cuda",
-        *args.split(),
-    ]
-    with open(f"{out}/stdout.txt", "w") as fh:
-        p = subprocess.Popen(
-            cmd, cwd=WS, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        )
-        for line in p.stdout:  # mirror into the Modal log so `modal app logs` shows progress
-            fh.write(line)
-            fh.flush()
-            print(f"[{name}] {line}", end="", flush=True)
-        rc = p.wait()
-    dst = f"/data/experiments/{name}"
-    shutil.rmtree(dst, ignore_errors=True)
-    shutil.copytree(out, dst)
+    vol.reload()  # see caches/results committed by other containers since this one started
+    members = [m.split(":", 1) for m in group.split("|") if m.strip()]
+    env = dict(os.environ, TIMU_DATA="/data/raw", PYTHONPATH=f"{WS}/src", TIMU_CACHE="/data/cache")
+    ready = threading.Event()
+
+    def run(name, args):
+        out = f"{WS}/experiments/{name}"
+        os.makedirs(out, exist_ok=True)
+        cmd = [
+            sys.executable,
+            f"scripts/{script}",
+            "--name",
+            name,
+            "--init",
+            "experiments/window_cnn_aux",
+            "--threads",
+            str(max(1, 4 // len(members))),
+            "--device",
+            "cuda",
+            *args.split(),
+        ]
+        with open(f"{out}/stdout.txt", "w") as fh:
+            p = subprocess.Popen(
+                cmd, cwd=WS, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            for line in p.stdout:  # mirror into the Modal log so `modal app logs` shows progress
+                fh.write(line)
+                fh.flush()
+                print(f"[{name}] {line}", end="", flush=True)
+                if " params, " in line:
+                    ready.set()  # data prepared (and cached): the other members may start
+            rc = p.wait()
+        ready.set()
+        dst = f"/data/experiments/{name}"
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(out, dst)
+        report = f"{out}/report.txt"
+        results.append((name, rc, Path(report).read_text() if os.path.exists(report) else "(no report)"))
+
+    results = []
+    threads = [threading.Thread(target=run, args=tuple(m)) for m in members]
+    threads[0].start()
+    if len(threads) > 1:
+        ready.wait(timeout=1800)
+        time.sleep(5)
+        for t in threads[1:]:
+            t.start()
+    for t in threads:
+        t.join()
     vol.commit()
-    report = f"{out}/report.txt"
-    return name, rc, open(report).read() if os.path.exists(report) else "(no report)"
+    return results
 
 
 @app.local_entrypoint()
-def main(runs: str = "", script: str = "train_context.py"):
-    configs = [(*r.split(":", 1), script) for r in (runs.split(";") if runs else DEFAULT_RUNS) if r.strip()]
-    for name, rc, report in train.starmap(configs):
-        print(f"== {name} exit {rc}\n{report}", flush=True)
+def main(runs: str = "", script: str = "train_context.py", group_size: int = 1):
+    """--runs "name:args;name:args;..."; --group-size k runs k configs at a time on one GPU (set TIMU_CPU accordingly)."""
+    configs = [r for r in (runs.split(";") if runs else DEFAULT_RUNS) if r.strip()]
+    groups = ["|".join(configs[i : i + group_size]) for i in range(0, len(configs), group_size)]
+    for results in train.starmap([(g, script) for g in groups]):
+        for name, rc, report in results:
+            print(f"== {name} exit {rc}\n{report}", flush=True)
