@@ -22,6 +22,14 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 - The `lb` column in `{train,val}_windows.csv` is empty everywhere (not documented).
 - Val is blind to one drone family: a high-angular-rate drone source has 63 train / **0 val** /
   16 test trajectories (742600). Consider a train-side holdout of that family as a second check.
+- Fast-flight check (2026-11-25): held out `drone_train_0027`–`0042` as eight recording pairs. On all
+  16 recordings, both gyro and accelerometer matched body-frame motion better when compared with
+  the labeled orientation and velocity. The gravity-only convention check called 11 of them world-frame.
+  With those pairs excluded from fitting and the same four raw-IMU features and 0.5 cutoff, the switch
+  selected 12/16 fast recordings with the old labels and 16/16 with motion-aware labels. On official val
+  it selected 6/9 vs 8/9 motion-aware body-frame recordings, with 0 vs 1 false positive out of 71 others.
+  This measures switch selection. Measuring velocity error on the fast holdout needs fresh normalization,
+  encoder initialization and context training with every recording in the holdout excluded.
 - Public LB is noisy: 4 fast drone flights (2 physical flights × 2 IMUs) are ~39 % of a public
   score (742600). Trust val.
 
@@ -113,6 +121,15 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   model's val predictions (3-fold OOF val 0.1748 -> 0.1722; drone 0.328 -> 0.316, car/human unchanged), applied
   to the train+val model's test predictions: private 0.172 -> **0.164** (rank 8), public 0.285 -> 0.273.
   The world fit is the useful part (room-axis drones); the body fit and an uncontrolled 5-parameter mix hurt human.
+- **Rotor-drag step (2026-11-25; code recovered from build/ into scripts/ on 2026-12-02):** `rotor_drag_*.py`,
+  `fast_flight_selector.py`, `audit_fast_frames.py`, `replay_setup.py`, `score_rotor_drag_probe.py`. They import
+  6th place's published smoother `replay_frozen_body_v4b_20260912.py` from
+  `external/winners/06-thisray/vendor/scripts` (thisray, licence **CC BY-NC 4.0**: fine for this non-commercial
+  project, keep the attribution). Inputs/caches they read live in `build/*.npz` (gitignored; regenerable).
+  **Rules note:** the submitted version applies the smoother to recordings picked by a raw-IMU on/off switch
+  (train-only logistic model, fixed 0.5 cutoff) — a per-recording selection of a fixed physics operator, not a
+  trained expert and no platform label, but close to the routing our rules discourage. The fully shared variant
+  (drag fits as extra proposals in the one learned gate) scored worse on val (0.1660-0.1670 OOF vs 0.1626).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
@@ -131,6 +148,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | w_b_tv (train+val; train-only twin w_b val 0.194) | — | 0.317 | 0.192 | 18 |
 | c_ft_e400_tv (train+val; twin c_ft_e400 val 0.175) | — | 0.285 | 0.172 | 11 |
 | c_ft_e400_tv + physics readout | (OOF 0.1722) | 0.273 | **0.164** | **8** |
+| d_e600_tv + physics readout | (OOF 0.1685) | 0.29199 | 0.16377 | 8 |
+| d_e600_tv + physics readout + smoother without drag | 0.16405 | 0.29007 | 0.15868 | 7 |
+| d_e600_tv + physics readout + rotor drag | (OOF 0.16256) | 0.28358 | **0.15800** | **7** |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
 Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then
