@@ -104,6 +104,12 @@ def parse(argv=None):
     )
     p.add_argument("--seq-layers", type=int, default=2, help="GRU / transformer layers")
     p.add_argument("--heads", type=int, default=8, help="transformer attention heads")
+    p.add_argument(
+        "--token-mix",
+        choices=("seq", "concat"),
+        default="seq",
+        help="seq: sub-second tokens are sequence steps; concat: mixed per second first (K x fewer GRU steps)",
+    )
     p.add_argument("--hidden", type=int, default=128, help="GRU hidden size (per direction)")
     p.add_argument(
         "--train-on-val",
@@ -587,6 +593,7 @@ def build_model(a, feat):
         seq=getattr(a, "seq", "gru"),
         layers=getattr(a, "seq_layers", 2),
         heads=getattr(a, "heads", 8),
+        token_mix=getattr(a, "token_mix", "seq"),
     )
 
 

@@ -141,17 +141,24 @@ class ContextModel(nn.Module):
         film: bool = False,
         seq: str = "gru",
         heads: int = 8,
+        token_mix: str = "seq",
     ):
         super().__init__()
         self.n_phys, self.n_sub, self.in_ch, self.tokens, self.film = n_phys, n_sub, in_ch, tokens, film
         self.seq = seq
+        self.token_mix = (
+            token_mix  # "seq": tokens are sequence steps; "concat": mixed per second before the sequence
+        )
         self.encoder = WindowEncoder(channels, in_ch)
         d, c = self.encoder.out_dim, channels[-1]
         d_in = hidden if seq == "gru" else 2 * hidden  # the transformer works at the GRU's output width
         if tokens > 1:
             self.phase = nn.Parameter(torch.zeros(tokens, c))
             self.proj_tok = nn.Sequential(nn.Linear(c + n_phys, d_in), nn.LayerNorm(d_in), nn.SiLU())
-            self.tok_pool = nn.Linear(2 * hidden, 1)
+            if token_mix == "concat":
+                self.mix = nn.Sequential(nn.Linear(tokens * d_in, d_in), nn.LayerNorm(d_in), nn.SiLU())
+            else:
+                self.tok_pool = nn.Linear(2 * hidden, 1)
         else:
             self.proj = nn.Sequential(nn.Linear(d + n_phys, d_in), nn.LayerNorm(d_in), nn.SiLU())
         if seq == "gru":
@@ -211,9 +218,14 @@ class ContextModel(nn.Module):
             t = tok + self.phase
             if self.n_phys:
                 t = torch.cat([t, phys[:, :, None, :].expand(-1, -1, K, -1)], -1)
-            ht = self._gru(self.proj_tok(t).reshape(B, L * K, -1), None if lengths is None else lengths * K)
-            ht = ht.view(B, L, K, -1)
-            h = (torch.softmax(self.tok_pool(ht), dim=2) * ht).sum(2)
+            if self.token_mix == "concat":  # one sequence step per second: K x fewer recurrent steps
+                h = self._gru(self.mix(self.proj_tok(t).reshape(B, L, -1)), lengths)
+            else:
+                ht = self._gru(
+                    self.proj_tok(t).reshape(B, L * K, -1), None if lengths is None else lengths * K
+                )
+                ht = ht.view(B, L, K, -1)
+                h = (torch.softmax(self.tok_pool(ht), dim=2) * ht).sum(2)
         else:
             h = self._gru(self.proj(fin), lengths)
         if self.film:
