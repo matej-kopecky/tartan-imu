@@ -143,6 +143,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   10 s -> 0.5 s; exploratory runs use `--no-extras` (skips TTA / dense-blend / warp check, ~2-3 min). Together
   ~20 % faster per exploratory 600-epoch run (~22 min). Two runs sharing one A10G (`--group-size 2`, `TIMU_CPU=8`):
   3.0 s/epoch each vs 1.97 alone -> 1.31x throughput, ~13 % cheaper per run but 1.5x slower each: not the default.
+- **64 chunks per batch (2026-12-02):** lr 2e-3 -> val 0.1704, lr 2.8e-3 -> **0.1684** (last-5 0.1697), vs 0.1706 at
+  32 chunks. Epoch 1.95 -> 1.64 s (41 ms/step: the GPU is saturated, so bigger batches stop paying here). New standard:
+  `--chunks 64 --lr 2.8e-3`, 600 epochs in ~18 min.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

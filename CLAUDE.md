@@ -77,7 +77,7 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
   batch in DEFAULT_RUNS), progress `modal app logs tartan-imu`, results
   `modal volume get timu-data experiments/<run> experiments/`. Starts in ~1 min. A10G first (L4 fallback). Standard recipe flags:
   `--shift --dense 0.5 --traj-uniform --phys-world --grav --L 32 --infer-L 64 --dropout 0.3 --wd 0.1 --warp-p 0.5
-  --warp-min 0.8 --warp-max 2.0 --film --tokens 4 --chunks 32 --lr 1.4e-3 --epochs 600` (~2 s/epoch on an A10G;
+  --warp-min 0.8 --warp-max 2.0 --film --tokens 4 --chunks 64 --lr 2.8e-3 --epochs 600` (~1.65 s/epoch, ~18 min on an A10G;
   add `--no-extras` for exploratory runs, `--train-on-val` for submission twins). `--group-size 2` with `TIMU_CPU=8`
   runs two configs on one GPU (13 % cheaper per run, 1.5x slower each).
 - Kaggle GPU (fallback; the free queue has taken 35 min to 3.5 h to start): edit `RUNS` in `kaggle_gpu/kernel/run.py`, then `kaggle_gpu/build_code_dataset.sh version`

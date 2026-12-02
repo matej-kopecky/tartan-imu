@@ -60,3 +60,5 @@ not normalized to all-zeros = 1.0). Run outputs (checkpoints, OOF predictions) g
 | 2026-12-02 | o_b32_600 | same, 32 chunks/batch, lr 1.4e-3 | 0.1706 | car .125 / dog .122 / drone .322 / human .113 | — | not submitted | equal accuracy, **23 min** (2.0 s/epoch): new standard recipe |
 | 2026-12-02 | t_b16_600 | same recipe, ALiBi transformer (3 layers, 8 heads, 1.88M params) instead of the GRU | 0.1916 | car .140 / dog .128 / drone .375 / human .123 | — | not submitted | clearly worse (drone, car); 27 min |
 | 2026-12-02 | t_b32_600 | transformer, 32 chunks, lr 1.4e-3 | 0.1906 (0.1843 with 32-s inference chunks) | — | — | not submitted | worse than GRU; only ~10% faster at 32 chunks (CPU pipeline bound) |
+| 2026-12-02 | c64_lr2 | standard recipe, 64 chunks/batch, lr 2e-3 | 0.1704 | car .128 / dog .123 / drone .316 / human .116 | — | not submitted | same as 32 chunks; 1.66 s/epoch |
+| 2026-12-02 | c64_lr28 | standard recipe, 64 chunks/batch, lr 2.8e-3 | **0.1684** | car .120 / dog .123 / drone .316 / human .115 | — | not submitted | best val so far (last-5 0.1697); 18.3 min per 600 epochs: new standard |
