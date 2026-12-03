@@ -36,7 +36,7 @@ from timu.augment import classify_frame, time_warp
 from timu.data import DATA_DIR, PLATFORMS, REPO, WIN, iter_trajs, load_index, load_traj, load_windows
 from timu.integration import N_PHYS, N_PHYS_WORLD, StrapdownTrack, gravity_channels
 from timu.metric import format_report, load_solution, score_detailed
-from timu.models import ContextModel
+from timu.models import ContextModel, adaptive_mean
 
 N_SUB = 10  # dense sub-steps per window (20 samples = 0.1 s each)
 N_GRAV = 6  # gravity channels (timu.integration.gravity_channels)
@@ -125,7 +125,7 @@ def parse(argv=None):
     p.add_argument(
         "--eval-every",
         type=int,
-        default=10,
+        default=25,
         help="score val every k epochs (always the first and the last 10)",
     )
     p.add_argument(
@@ -296,6 +296,10 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=Non
             f[i, :m] = ph
         ps.append(t["p"])
         lens.append(m)
+    # longest chunk first: the GRU can then pack without index permutations (no host<->device syncs)
+    o = np.argsort(-np.asarray(lens), kind="stable")
+    x, y, yd, f = x[o], y[o], yd[o], f[o]
+    ps, lens = [ps[i] for i in o], [lens[i] for i in o]
     return (
         torch.from_numpy(x),
         torch.from_numpy(y),
@@ -321,24 +325,21 @@ def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
         h = model.encoder.feature_map(x[i : i + 2048].to(dev))
         fs.append(model.encoder.pool(h))
         if with_dense and model.n_sub:
-            subs.append(torch.nn.functional.adaptive_avg_pool1d(h, model.n_sub).transpose(1, 2))
+            subs.append(adaptive_mean(h, model.n_sub))
         if model.tokens > 1:
-            toks.append(torch.nn.functional.adaptive_avg_pool1d(h, model.tokens).transpose(1, 2))
+            toks.append(adaptive_mean(h, model.tokens))
     f = torch.cat(fs)
     sub = torch.cat(subs) if subs else None
     tok = torch.cat(toks) if toks else None
-
-    def phys(s, m):
-        if d["track"] is None:
-            return None
-        return torch.from_numpy(d["track"].features(start + s * WIN, m)).to(dev)
 
     if n <= L:
         starts, Lc = [0], n
     else:
         stride = max(1, L // 4)
         starts, Lc = sorted(set(list(range(0, n - L + 1, stride)) + [n - L])), L
-    ph = torch.stack([phys(s, Lc) for s in starts]) if d["track"] is not None else None
+    ph = None
+    if d["track"] is not None:  # one host->device copy for all chunks
+        ph = torch.from_numpy(np.stack([d["track"].features(start + s * WIN, Lc) for s in starts])).to(dev)
     sb = torch.stack([sub[s : s + Lc] for s in starts]) if sub is not None else None
     tb = torch.stack([tok[s : s + Lc] for s in starts]) if tok is not None else None
     v, _, dense = model.forward_features(
@@ -346,10 +347,10 @@ def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
     )
     w = (np.hanning(Lc + 2)[1:-1] + 0.1).astype(np.float32)[:, None]
     acc, accd, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
-    v = v.float()
+    v = v.float().cpu().numpy()  # one device->host copy, not one per chunk
     vd = dense.float().mean(2).cpu().numpy() if dense is not None else None
     for j, s in enumerate(starts):
-        acc[s : s + Lc] += v[j].cpu().numpy() * w
+        acc[s : s + Lc] += v[j] * w
         if vd is not None:
             accd[s : s + Lc] += vd[j] * w
         wsum[s : s + Lc] += w
@@ -456,7 +457,7 @@ def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header):
                 b[["vx", "vy", "vz"]] = (1 - wgt) * vpred[["vx", "vy", "vz"]] + wgt * vdense[
                     ["vx", "vy", "vz"]
                 ]
-                sweep[wgt] = score_detailed(b, sol)["score"]
+                sweep[wgt] = score_detailed(b, sol, check=False)["score"]
             extra["dense_blend"] = sweep
             lines.append(
                 "dense-head blend (weight -> val score): "
@@ -622,6 +623,16 @@ def init_model(a, feat):
     return model, mean, std
 
 
+def _cpu_model():
+    """CPU model name: the GPU step is close to the CPU's kernel-launch speed, so a slow host shows in s/epoch."""
+    try:
+        return next(
+            ln.split(":", 1)[1].strip() for ln in open("/proc/cpuinfo") if ln.startswith("model name")
+        )
+    except (OSError, StopIteration):
+        return "unknown"
+
+
 def main():
     a = parse()
     torch.manual_seed(a.seed)
@@ -663,7 +674,7 @@ def main():
     print(
         f"{a.name}: {n_params:,} params, {steps} steps/epoch of {a.chunks}x{a.L}, in_ch {feat.in_ch}, "
         f"n_phys {feat.n_phys}, shift={a.shift}, workers {a.workers}, "
-        f"{torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu'}",
+        f"{torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu'}, host CPU {_cpu_model()}",
         flush=True,
     )
 
@@ -675,14 +686,21 @@ def main():
         t0 = time.time()
         model.train()
         tot = torch.zeros((), device=dev)
+        wait = 0.0  # seconds this epoch spent waiting for the batch workers
         for _ in range(steps):
-            tot += train_step(model, opt, next(batches), a, dev, amp_dtype, scaler)  # no per-step GPU sync
+            tw = time.perf_counter()
+            batch = next(batches)
+            wait += time.perf_counter() - tw
+            tot += train_step(model, opt, batch, a, dev, amp_dtype, scaler)  # no per-step GPU sync
             sched.step()
+        diag = {"wait": wait}
+        if dev.type == "cuda":  # allocator retries free cached blocks with a device-wide sync
+            diag["alloc_retries"] = torch.cuda.memory_stats(dev).get("num_alloc_retries", 0)
         if not (ep == 1 or ep % a.eval_every == 0 or ep > a.epochs - 10):
-            row = {"epoch": ep, "train_ave": tot.item() / steps, "sec": time.time() - t0}
+            row = {"epoch": ep, "train_ave": tot.item() / steps, "sec": time.time() - t0, **diag}
             log.append(row)
             continue
-        d = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol)
+        d = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol, check=False)
         row = {
             "epoch": ep,
             "train_ave": tot.item() / steps,
@@ -690,6 +708,7 @@ def main():
             "val_AVE": d["AVE"],
             "val_ATE20": d["ATE20"],
             "sec": time.time() - t0,
+            **diag,
             **{f"AVE_{q}": d["per_platform"].loc[q, "AVE"] for q in PLATFORMS},
         }
         log.append(row)

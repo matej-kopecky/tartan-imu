@@ -1,12 +1,12 @@
 """Benchmark one train_context.py configuration on the current GPU: where does the time go, and what helps?
 
 Same arguments as train_context.py, plus --steps. Measures
-  1. batch production by the DataLoader workers alone (no GPU),
-  2. GPU time per training step on pre-loaded batches, for precision/autotune variants
-     (fp32, + cuDNN autotune, + TF32, + bf16 autocast, + fp16 autocast with loss scaling),
-  3. the real pipeline (workers + GPU) with the fastest variant,
-  4. one val prediction pass (fp32 and with the fastest autocast), and
-  5. the top CUDA kernels (torch.profiler) for the fastest variant.
+  1. batch production by the DataLoader workers alone (no GPU) and how many batches need GRU packing,
+  2. GPU time per training step on pre-loaded batches (TF32; batches reversed = the old unsorted packing
+     path; bf16 autocast), and 2b. the host<->device synchronisations left in a training step,
+  3. the real pipeline (workers + GPU) with 4 / 2 / 1 intra-op threads in the main process,
+  4. one periodic evaluation (val prediction + scoring), and
+  5. the top CUDA kernels (torch.profiler).
 
     uv run python scripts/bench_context.py --name bench --init experiments/window_cnn_aux <recipe flags> --steps 60
     modal run modal_gpu/timu_modal.py --script bench_context.py --runs "bench:<recipe flags> --steps 60"
@@ -79,77 +79,90 @@ def main():
     loader_ms = 10 * (time.perf_counter() - t0)
     print(f"[1] workers produce a batch every {loader_ms:.1f} ms", flush=True)
 
-    # 2. GPU time per step on pre-loaded batches
-    batches = [next(it) for _ in range(20)]
-    variants = [
-        ("fp32", "off", False, False),
-        ("fp32 + cuDNN autotune", "off", False, True),
-        ("TF32 + autotune", "off", True, True),
-        ("bf16 + TF32 + autotune", "bf16", True, True),
-        ("fp16 + TF32 + autotune", "fp16", True, True),
-    ]
-    res = {}
-    for name, amp, tf32, bench in variants:
-        a.amp, a.tf32, a.cudnn_benchmark = amp, tf32, bench
-        amp_dtype, scaler = tc.setup_backends(a)
-        model = copy.deepcopy(model0).to(dev).train()
-        opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
-        try:
-            res[name] = gpu_ms_per_step(model, opt, batches, a, dev, amp_dtype, scaler, n)
-            print(
-                f"[2] {name:24s} {res[name]:6.1f} ms/step -> {res[name] * steps_epoch / 1000:5.2f} s/epoch",
-                flush=True,
-            )
-        except Exception as e:  # noqa: BLE001 - report and continue with the other variants
-            print(f"[2] {name:24s} FAILED: {repr(e)[:200]}", flush=True)
-    best = min(res, key=res.get)
-    a.amp, a.tf32, a.cudnn_benchmark = next((amp, tf32, b) for nm, amp, tf32, b in variants if nm == best)
-    amp_dtype, scaler = tc.setup_backends(a)
-
-    # 3. real pipeline with the fastest variant
-    model = copy.deepcopy(model0).to(dev).train()
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
-    for _ in range(5):
-        tc.train_step(model, opt, next(it), a, dev, amp_dtype, scaler)
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(n):
-        tc.train_step(model, opt, next(it), a, dev, amp_dtype, scaler)
-    torch.cuda.synchronize()
-    e2e = 1000 * (time.perf_counter() - t0) / n
+    packed = [b for b in (next(it) for _ in range(200)) if int(b[5].min()) < a.L]
     print(
-        f"[3] real pipeline with '{best}': {e2e:.1f} ms/step -> {e2e * steps_epoch / 1000:.2f} s/epoch "
-        f"(GPU alone {res[best]:.1f}, workers {loader_ms:.1f})",
+        f"[1] {len(packed) / 2:.0f} % of batches hold a chunk shorter than {a.L} s (packed GRU path)",
         flush=True,
     )
 
-    # 4. val prediction pass
+    # 2. GPU time per step on pre-loaded batches (sorted = as the sampler delivers them; reversed = the old
+    #    unsorted packing path with its index permutations)
+    batches = [next(it) for _ in range(20)]
+    rev = [tuple(t if t is None else t.flip(0).pin_memory() for t in b) for b in batches]
+    variants = [
+        ("TF32 + autotune", "off", batches),
+        ("TF32, batches reversed", "off", rev),
+        ("bf16 + TF32 + autotune", "bf16", batches),
+    ]
+    res = {}
+    for name, amp, bb in variants:
+        a.amp, a.tf32, a.cudnn_benchmark = amp, True, True
+        amp_dtype, scaler = tc.setup_backends(a)
+        model = copy.deepcopy(model0).to(dev).train()
+        opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd, fused=True)
+        res[name] = gpu_ms_per_step(model, opt, bb, a, dev, amp_dtype, scaler, n)
+        print(
+            f"[2] {name:24s} {res[name]:6.1f} ms/step -> {res[name] * steps_epoch / 1000:5.2f} s/epoch",
+            flush=True,
+        )
+    a.amp = "off"
+    amp_dtype, scaler = tc.setup_backends(a)
+
+    # 2b. host<->device synchronisations left in a training step (torch sync debug mode)
+    import collections
+    import warnings
+
+    model = copy.deepcopy(model0).to(dev).train()
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd, fused=True)
+    tc.train_step(model, opt, batches[0], a, dev, amp_dtype, scaler)
+    torch.cuda.synchronize()
+    syncs = collections.Counter()
+    for b in [batches[0], *(packed[:1] or [])]:
+        torch.cuda.set_sync_debug_mode("warn")
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            tc.train_step(model, opt, b, a, dev, amp_dtype, scaler)
+        torch.cuda.set_sync_debug_mode(0)
+        torch.cuda.synchronize()
+        syncs.update(f"{Path(w.filename).name}:{w.lineno}" for w in ws if "synchroniz" in str(w.message))
+    print(f"[2b] syncs in one full + one packed training step: {dict(syncs) or 'none'}", flush=True)
+
+    # 3. real pipeline (workers + GPU) at 4 / 2 / 1 intra-op threads in the main process
+    for threads in (4, 2, 1):
+        torch.set_num_threads(threads)
+        for _ in range(5):
+            tc.train_step(model, opt, next(it), a, dev, amp_dtype, scaler)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(n):
+            tc.train_step(model, opt, next(it), a, dev, amp_dtype, scaler)
+        torch.cuda.synchronize()
+        e2e = 1000 * (time.perf_counter() - t0) / n
+        print(
+            f"[3] real pipeline, {threads} main threads: {e2e:.1f} ms/step -> {e2e * steps_epoch / 1000:.2f} s/epoch "
+            f"(GPU alone {res['TF32 + autotune']:.1f}, workers {loader_ms:.1f})",
+            flush=True,
+        )
+
+    # 4. one periodic evaluation: val prediction + scoring
+    from timu.metric import load_solution, score_detailed
+
+    sol = load_solution("val")
     Xva, iva = load_windows("val")
     cva = tc.prep_split(iva, Xva, feat)
     Li = a.infer_L or a.L
-    for label, dtype in (("fp32", None), (best, amp_dtype)):
-        with torch.autocast("cuda", dtype=dtype, enabled=dtype is not None):
-            tc.predict_split(model, iva, cva, Li, mean, std)  # warm-up
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            tc.predict_split(model, iva, cva, Li, mean, std)
-            torch.cuda.synchronize()
-        print(f"[4] val prediction ({label}): {time.perf_counter() - t0:.2f} s", flush=True)
-
-    # 4b. bigger batches: GPU time per window-second (TF32 + autotune), 16 vs 32 chunks
-    for chunks in (16, 32):
-        a.chunks = chunks
-        bb = [
-            tc.sample_batch(
-                trajs, by_platform, np.random.default_rng(i), chunks, a.L, a.shift, mean, std, feat, warp
-            )
-            for i in range(8)
-        ]
-        m2 = copy.deepcopy(model0).to(dev).train()
-        o2 = torch.optim.AdamW(m2.parameters(), lr=a.lr, weight_decay=a.wd)
-        ms = gpu_ms_per_step(m2, o2, bb, a, dev, amp_dtype, scaler, n)
+    tc.predict_split(model, iva, cva, Li, mean, std)  # warm-up (cuDNN autotune for the val shapes)
+    for _ in range(2):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        vp = tc.predict_split(model, iva, cva, Li, mean, std)
+        t1 = time.perf_counter()
+        score_detailed(vp, sol, check=False)
+        t2 = time.perf_counter()
+        score_detailed(vp, sol)
+        t3 = time.perf_counter()
         print(
-            f"[4b] {chunks} chunks x {a.L}: {ms:.1f} ms/step = {1000 * ms / (chunks * a.L):.1f} us per window",
+            f"[4] val prediction {t1 - t0:.2f} s, scoring {t2 - t1:.2f} s (with the official cross-check {t3 - t2:.2f} s)",
             flush=True,
         )
 
@@ -158,6 +171,7 @@ def main():
 
     model.train()  # the val pass above left it in eval mode
 
+    torch.set_num_threads(4)
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
         for i in range(10):
             tc.train_step(model, opt, batches[i], a, dev, amp_dtype, scaler)

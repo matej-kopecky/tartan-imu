@@ -153,6 +153,20 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   (+4 cores is ~13 % of the hourly price). Now the Modal default (`TIMU_CPU=8`, workers = cores - 1). GPU profile
   (bf16): GRU fwd+bwd 34 % of kernel time, convs ~21 %, BatchNorm bwd 9 %, adaptive_avg_pool1d bwd 9 % (now a
   matmul, `models.adaptive_mean`); kernels add up to ~24 ms of the 34 ms step, the rest is launch gaps.
+- **No host<->device syncs in the step (2026-12-03).** Ideas from sol, astra, Fable 5.2 and Gemini (answers in
+  `~/panel-runs/20261203T092831Z-*`). Every 64-chunk batch holds a short chunk, so every step packed the GRU input
+  with `enforce_sorted=False`, which permutes the batch with index tensors copied host->device and back: two
+  stream syncs per step. FiLM copied `lengths` with a blocking copy: a third. Fixes: the sampler sorts chunks
+  longest-first (`enforce_sorted=True`), FiLM copies non-blocking, val prediction copies once per trajectory,
+  periodic evals skip the official cross-check in `score_detailed` (0.53 -> 0.27 s) and run every 25 epochs (34
+  evals instead of 70). All outputs identical (checked on CPU). Bench: GPU step 34.6 -> 25.9 ms (the old packing
+  path alone costs 5.4 ms), no syncs left (`torch.cuda.set_sync_debug_mode`), main-process threads 1/2/4 make no
+  difference. 50-epoch run 1.05 s/epoch (was 1.41), worker wait 0.01 s/epoch; a 600-epoch run would take ~11-12
+  min. The 600-epoch confirmation (val 0.1703, same) ran at 1.34 s/epoch on what was probably a slower host: the
+  step now runs close to the CPU's kernel-launch speed, so host speed shows. The trainer now logs the host CPU
+  model and per-epoch worker wait (`wait`, `alloc_retries` columns). With the syncs gone bf16 autocast helps:
+  25.9 -> 22.8 ms (accuracy not tested yet). Next: bf16, CUDA graphs / torch.compile, 128 chunks, fewer epochs +
+  EMA.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

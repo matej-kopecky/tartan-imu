@@ -215,9 +215,11 @@ class ContextModel(nn.Module):
         if self.seq != "gru":
             return self.attn(h, None if lengths is None or int(lengths.min()) >= h.shape[1] else lengths)
         if lengths is not None and int(lengths.min()) < h.shape[1]:
-            packed = nn.utils.rnn.pack_padded_sequence(
-                h, lengths.cpu(), batch_first=True, enforce_sorted=False
-            )
+            # The training sampler sorts chunks longest-first, so enforce_sorted=True: the unsorted path
+            # permutes the batch with index tensors copied host->device and back, and each of those
+            # blocking copies stalls the CPU until the GPU has drained its queue (twice per step).
+            srt = bool((lengths[:-1] >= lengths[1:]).all())
+            packed = nn.utils.rnn.pack_padded_sequence(h, lengths.cpu(), batch_first=True, enforce_sorted=srt)
             out, _ = self.gru(packed)
             out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=h.shape[1])
             return out
@@ -245,7 +247,10 @@ class ContextModel(nn.Module):
             if lengths is None:
                 m = torch.ones(B, L, device=f.device)
             else:
-                m = (torch.arange(L, device=f.device)[None, :] < lengths.to(f.device)[:, None]).float()
+                m = (
+                    torch.arange(L, device=f.device)[None, :]
+                    < lengths.to(f.device, non_blocking=True)[:, None]
+                ).float()
             e = self.emb((f * m[..., None]).sum(1) / m.sum(1, keepdim=True).clamp(min=1))
             self.last_chunk_logits = self.chunk_platform(e)
             gamma, beta = self.film_layer(e).chunk(2, dim=-1)

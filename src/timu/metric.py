@@ -70,8 +70,12 @@ def score(submission: pd.DataFrame, solution: pd.DataFrame) -> float:
     return official.score(solution, submission, "window_id")
 
 
-def score_detailed(submission: pd.DataFrame, solution: pd.DataFrame) -> dict:
-    """Score plus per-platform AVE / ATE20 and per-trajectory rows, aggregated exactly as the scorer does."""
+def score_detailed(submission: pd.DataFrame, solution: pd.DataFrame, check: bool = True) -> dict:
+    """Score plus per-platform AVE / ATE20 and per-trajectory rows, aggregated exactly as the scorer does.
+
+    check: also run the official scorer and assert the totals match (doubles the cost; the training loop's
+    periodic evaluations skip it, final reports keep it).
+    """
     m = solution.merge(
         submission[["window_id", "vx", "vy", "vz"]].rename(
             columns={"vx": "vx_pred", "vy": "vy_pred", "vz": "vz_pred"}
@@ -103,8 +107,9 @@ def score_detailed(submission: pd.DataFrame, solution: pd.DataFrame) -> dict:
     )
     ave, ate = per_platform["AVE"].mean(), per_platform["ATE20"].mean()
     total = official.W_AVE * ave / official.AVE_REF + official.W_ATE * ate / official.ATE_REF
-    ref = score(submission, solution)
-    assert abs(total - ref) < 1e-9, (total, ref)
+    if check:
+        ref = score(submission, solution)
+        assert abs(total - ref) < 1e-9, (total, ref)
     return {"score": total, "AVE": ave, "ATE20": ate, "per_platform": per_platform, "per_traj": per_traj}
 
 
