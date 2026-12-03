@@ -188,6 +188,18 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   64 vs 128 chunks, paired: seed 0 0.1703 vs 0.1690, seed 1 0.1713 vs 0.1730 (means 0.1708 / 0.1710): equal, so
   128 chunks at lr 4e-3 stays the standard (0.96 s/epoch, 10.5 min vs 1.09 s, 11.9 min). Speed work summary:
   62 min (T4) -> 10.5 min per 600-epoch run; the step is GPU-bound in fp32 (47 ms, launch floor 9 ms).
+- **Accuracy panel, round 1 (2026-12-03).** Ideas from sol, astra and Fable 5.2 (`~/panel-runs/20261203T122331Z-*`):
+  longer physics-fit horizon, a racing-family holdout (`drone_train_0000-0042`) as a test-like check, rotor drag
+  inside the network, per-chunk loss averaging, an ATE-aware fine-tune in GT-rotated coordinates, fitting the
+  readout on cross-fitted predictions of all 475 recordings. Tested so far (two seeds each):
+  - Readout horizon (`physics_readout.py --L`, gate OOF): 16 s -0.0039 vs the network, 32 s -0.0038, 64 s 0.0000,
+    128 s +0.0013, whole recording +0.0039; the drone world-only proposal degrades 0.61 (16 s) -> 0.84 (64 s). Our
+    rigid world fit (V0, constant drift, R0) cannot span long horizons. Marco's long-horizon gain comes from a
+    soft estimator (velocity per step, slowly varying biases / scale / rotation, network uncertainty), a
+    different and larger build. Keep 16 s.
+  - `--loss-norm chunk` (every chunk weighs the same; the pooled mean down-weights short and fast-warped drone
+    chunks: 25 % of train drone flights are under 32 s): val worse, paired +0.0018 / +0.0041, drone AVE up.
+    It targets fast test drones that val lacks, so re-judge it on the racing-family holdout.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

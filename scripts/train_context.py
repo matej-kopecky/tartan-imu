@@ -133,6 +133,12 @@ def parse(argv=None):
         "--amp", choices=("off", "bf16", "fp16"), default="off", help="autocast precision for the model"
     )
     p.add_argument(
+        "--loss-norm",
+        choices=("window", "chunk"),
+        default="window",
+        help="average the losses over all valid windows (window) or per chunk, then over chunks (chunk)",
+    )
+    p.add_argument(
         "--amp-scope",
         choices=("all", "encoder", "no-gru"),
         default="all",
@@ -535,12 +541,21 @@ def batch_loader(stream, workers, pin):
     return iter(loader)
 
 
-def _masked_mean(x, m):
-    """Mean of x over valid (B, L) positions without boolean indexing (no device-to-host sync)."""
+def _masked_mean(x, m, per_chunk=False):
+    """Mean of x over valid (B, L) positions without boolean indexing (no device-to-host sync).
+
+    per_chunk: average within each chunk first, then over chunks, so every sampled chunk (and so every platform,
+    which the sampler draws uniformly) weighs the same however many valid windows it has. The pooled mean lets a
+    32-window chunk count 3x a 10-window one: short and fast-warped drone flights get less weight than intended.
+    """
     m = m.to(x.dtype)
     while m.dim() < x.dim():
         m = m[..., None]
-    return (x * m).sum() / (m.expand_as(x).sum()).clamp(min=1)
+    m = m.expand_as(x)
+    if per_chunk:
+        dims = tuple(range(1, x.dim()))
+        return ((x * m).sum(dims) / m.sum(dims).clamp(min=1)).mean()
+    return (x * m).sum() / m.sum().clamp(min=1)
 
 
 def train_step(model, opt, batch, a, dev, amp_dtype=None, scaler=None):
@@ -552,23 +567,24 @@ def train_step(model, opt, batch, a, dev, amp_dtype=None, scaler=None):
         v, logits, dense = model(x, lens, ph)
     v = v.float()
     L = v.shape[1]
+    pc = a.loss_norm == "chunk"
     mask = torch.arange(L, device=dev)[None, :] < lens.to(dev, non_blocking=True)[:, None]
-    loss_v = _masked_mean(torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6), mask)
+    loss_v = _masked_mean(torch.sqrt(((v - y) ** 2).sum(-1) + 1e-6), mask, pc)
     loss = loss_v
     if a.aux:
         ce = F.cross_entropy(
             logits.float().reshape(-1, logits.shape[-1]), p.repeat_interleave(L), reduction="none"
         )
-        loss = loss + a.aux * _masked_mean(ce.view(-1, L), mask)
+        loss = loss + a.aux * _masked_mean(ce.view(-1, L), mask, pc)
         if model.film:
             loss = loss + a.aux * F.cross_entropy(model.last_chunk_logits.float(), p)
     if a.dense:
-        loss = loss + a.dense * _masked_mean(torch.sqrt(((dense.float() - yd) ** 2).sum(-1) + 1e-6), mask)
+        loss = loss + a.dense * _masked_mean(torch.sqrt(((dense.float() - yd) ** 2).sum(-1) + 1e-6), mask, pc)
     if a.drift:
         cum = torch.cumsum((v - y) * mask[..., None], dim=1)
         t = torch.arange(1, L + 1, dtype=v.dtype, device=dev)
         loss = loss + a.drift * _masked_mean(
-            torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :], mask
+            torch.sqrt((cum**2).sum(-1) + 1e-6) / torch.sqrt(t)[None, :], mask, pc
         )
     opt.zero_grad(set_to_none=True)
     if scaler is not None:

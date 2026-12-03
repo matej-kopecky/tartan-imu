@@ -161,9 +161,15 @@ def main():
     ap.add_argument("--apply-test", default=None, help="test_submission.csv of the matching train+val model")
     ap.add_argument("--out", default=None)
     ap.add_argument("--folds", type=int, default=3)
+    ap.add_argument(
+        "--L", type=int, default=16, help="fit horizon in windows (seconds); 0 = the whole recording"
+    )
+    ap.add_argument("--stride", type=int, default=0, help="chunk stride (default L/2)")
     a = ap.parse_args()
+    L = a.L or 10**6
+    stride = a.stride or max(1, L // 2)
 
-    idx, pred, pB, rB, pW, rW, noise = proposals("val", f"{a.val_run}/val_pred.csv")
+    idx, pred, pB, rB, pW, rW, noise = proposals("val", f"{a.val_run}/val_pred.csv", L, stride)
     true = idx[["vx", "vy", "vz"]].to_numpy()
     wts = window_weights(idx)
     sol = load_solution("val")
@@ -211,7 +217,9 @@ def main():
         "mean gate weights per platform (OOF):",
         gw.groupby("platform").mean().round(3).to_dict(orient="index"),
     )
-    print(f"val predictions of {a.val_run}")
+    print(
+        f"val predictions of {a.val_run}, fit horizon {'whole recording' if not a.L else f'{L} s'}, stride {stride}"
+    )
     for name, s, pp in rows:
         print(f"  {name:26s} {s:.4f}  {pp}")
 
@@ -226,7 +234,7 @@ def main():
 
     if a.apply_test:
         gate = fit_gate(Frec, np.stack([pred, pW], 1), true, wts)
-        tidx, tpred, tB, trB, tW, trW, tnoise = proposals("test", a.apply_test)
+        tidx, tpred, tB, trB, tW, trW, tnoise = proposals("test", a.apply_test, L, stride)
         Ft = rec_features(tidx, tpred, tB, trB, tW, trW, tnoise)
         out, tw = gate(Ft, np.stack([tpred, tW], 1))
         print(
