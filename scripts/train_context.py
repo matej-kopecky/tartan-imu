@@ -19,6 +19,7 @@ extra.json. `scripts/eval_context.py <run dir>` re-runs final_eval on a saved ru
 """
 
 import argparse
+import copy
 import hashlib
 import inspect
 import json
@@ -143,6 +144,13 @@ def parse(argv=None):
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--ema",
+        type=float,
+        default=0.0,
+        help="EMA decay of the weights, e.g. 0.999 (0 = off); evaluates and keeps the EMA weights, logs the raw "
+        "weights' score as val_raw",
+    )
     return p.parse_args(argv)
 
 
@@ -570,6 +578,33 @@ def train_step(model, opt, batch, a, dev, amp_dtype=None, scaler=None):
     return loss_v.detach()
 
 
+class WeightEMA:
+    """Exponential moving average of the weights and float buffers (BatchNorm statistics).
+
+    One foreach lerp per optimiser step and no host<->device syncs (torch's AveragedModel reads its step
+    counter back from the device on every update). The decay warms up as min(decay, (1 + t) / (10 + t)).
+    """
+
+    def __init__(self, model, decay):
+        self.model = copy.deepcopy(model).eval()
+        self.decay, self.t = decay, 0
+        pairs = [
+            (e, s)
+            for e, s in zip(
+                [*self.model.parameters(), *self.model.buffers()], [*model.parameters(), *model.buffers()]
+            )
+            if e.dtype.is_floating_point
+        ]
+        for e, _ in pairs:
+            e.requires_grad_(False)
+        self.dst, self.src = [e for e, _ in pairs], [s for _, s in pairs]
+
+    @torch.no_grad()
+    def update(self):
+        self.t += 1
+        torch._foreach_lerp_(self.dst, self.src, 1 - min(self.decay, (1 + self.t) / (10 + self.t)))
+
+
 def setup_backends(a):
     """Precision / autotuning switches; returns (autocast dtype or None, GradScaler or None)."""
     torch.backends.cuda.matmul.allow_tf32 = bool(a.tf32)
@@ -626,11 +661,12 @@ def init_model(a, feat):
 def _cpu_model():
     """CPU model name: the GPU step is close to the CPU's kernel-launch speed, so a slow host shows in s/epoch."""
     try:
-        return next(
-            ln.split(":", 1)[1].strip() for ln in open("/proc/cpuinfo") if ln.startswith("model name")
-        )
-    except (OSError, StopIteration):
+        head = Path("/proc/cpuinfo").read_text().split("\n\n")[0]
+    except OSError:
         return "unknown"
+    info = {k.strip(): v.strip() for k, v in (ln.split(":", 1) for ln in head.splitlines() if ":" in ln)}
+    keys = ("vendor_id", "cpu family", "model", "cpu MHz")
+    return info.get("model name") or " ".join(f"{k} {info[k]}" for k in keys if k in info) or "unknown"
 
 
 def main():
@@ -670,6 +706,8 @@ def main():
         model.parameters(), lr=a.lr, weight_decay=a.wd, fused=bool(a.fused_adam) and dev.type == "cuda"
     )
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
+    ema = WeightEMA(model, a.ema) if a.ema > 0 else None
+    eval_model = ema.model if ema is not None else model  # the weights that are scored, kept and submitted
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"{a.name}: {n_params:,} params, {steps} steps/epoch of {a.chunks}x{a.L}, in_ch {feat.in_ch}, "
@@ -693,6 +731,8 @@ def main():
             wait += time.perf_counter() - tw
             tot += train_step(model, opt, batch, a, dev, amp_dtype, scaler)  # no per-step GPU sync
             sched.step()
+            if ema is not None:
+                ema.update()
         diag = {"wait": wait}
         if dev.type == "cuda":  # allocator retries free cached blocks with a device-wide sync
             diag["alloc_retries"] = torch.cuda.memory_stats(dev).get("num_alloc_retries", 0)
@@ -700,7 +740,11 @@ def main():
             row = {"epoch": ep, "train_ave": tot.item() / steps, "sec": time.time() - t0, **diag}
             log.append(row)
             continue
-        d = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol, check=False)
+        d = score_detailed(predict_split(eval_model, iva, cva, Li, mean, std), sol, check=False)
+        if ema is not None:
+            diag["val_raw"] = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol, check=False)[
+                "score"
+            ]
         row = {
             "epoch": ep,
             "train_ave": tot.item() / steps,
@@ -719,7 +763,7 @@ def main():
         )
         if a.train_on_val or d["score"] < best[0]:  # trained on val: its score can't select, keep the last
             best = (d["score"], ep)
-            torch.save(model.state_dict(), out / "best.pt")
+            torch.save(eval_model.state_dict(), out / "best.pt")
 
     model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
     held = "VAL WAS TRAINED ON (not held out), last epoch kept" if a.train_on_val else f"best epoch {best[1]}"

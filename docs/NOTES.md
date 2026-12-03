@@ -165,8 +165,14 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   min. The 600-epoch confirmation (val 0.1703, same) ran at 1.34 s/epoch on what was probably a slower host: the
   step now runs close to the CPU's kernel-launch speed, so host speed shows. The trainer now logs the host CPU
   model and per-epoch worker wait (`wait`, `alloc_retries` columns). With the syncs gone bf16 autocast helps:
-  25.9 -> 22.8 ms (accuracy not tested yet). Next: bf16, CUDA graphs / torch.compile, 128 chunks, fewer epochs +
-  EMA.
+  25.9 -> 22.8 ms (accuracy not tested yet).
+- **bf16, 128 chunks, fewer epochs + EMA (2026-12-03).** 128 chunks/batch at lr 4e-3 (20 steps/epoch): val 0.1690,
+  same as 64 chunks (600-epoch runs so far: 0.1684 / 0.1706 / 0.1703 / 0.1686, mean 0.1695), 0.96 s/epoch, 10.5 min
+  -> new standard (lr 5.6e-3: 0.1714, worse). bf16 autocast: val 0.1686, accuracy fine, but 1.15 s/epoch in the real
+  run vs 0.91 predicted by the GPU-alone benchmark; hosts vary by up to ~25 % now that the step runs near the
+  CPU's kernel-launch speed, so only a same-container comparison can say whether bf16 is faster. Weight EMA
+  (`--ema`, sync-free, off by default): no gain (0.1708 EMA vs 0.1703 raw at 450 epochs; OneCycle already anneals
+  to ~0). 450 epochs: 0.1703, ~0.001 worse than the 600-epoch mean, within noise; 9.4 min.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
