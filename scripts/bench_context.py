@@ -91,15 +91,18 @@ def main():
     batches = [next(it) for _ in range(20)]
     rev = [tuple(t if t is None else t.flip(0).pin_memory() for t in b) for b in batches]
     variants = [
-        ("TF32 + autotune", "off", batches),
-        ("TF32, batches reversed", "off", rev),
-        ("bf16 + TF32 + autotune", "bf16", batches),
+        ("TF32 + autotune", "off", batches, "all"),
+        ("TF32, batches reversed", "off", rev, "all"),
+        ("bf16 everywhere", "bf16", batches, "all"),
+        ("bf16 CNN encoder only", "bf16", batches, "encoder"),
+        ("bf16 except the GRU", "bf16", batches, "no-gru"),
     ]
     res = {}
-    for name, amp, bb in variants:
+    for name, amp, bb, scope in variants:
         a.amp, a.tf32, a.cudnn_benchmark = amp, True, True
         amp_dtype, scaler = tc.setup_backends(a)
         model = copy.deepcopy(model0).to(dev).train()
+        model.amp_scope = scope
         opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd, fused=True)
         res[name] = gpu_ms_per_step(model, opt, bb, a, dev, amp_dtype, scaler, n)
         print(
@@ -144,9 +147,11 @@ def main():
             f"[2c] launch floor ({'TF32' if amp == 'off' else amp}, 2 chunks): {ms:.1f} ms/step", flush=True
         )
 
-    # 3. real pipeline (workers + GPU), TF32 and bf16 alternated so host drift cannot bias the comparison
-    for amp in ("off", "bf16", "off", "bf16"):
+    # 3. real pipeline (workers + GPU), precision variants alternated so host drift cannot bias the comparison
+    model.amp_scope = "all"
+    for amp, scope in [("off", "all"), ("bf16", "encoder"), ("bf16", "no-gru"), ("bf16", "all")] * 2:
         a.amp = amp
+        model.amp_scope = scope
         amp_dtype, scaler = tc.setup_backends(a)
         for _ in range(5):
             tc.train_step(model, opt, next(it), a, dev, amp_dtype, scaler)
@@ -157,11 +162,12 @@ def main():
         torch.cuda.synchronize()
         e2e = 1000 * (time.perf_counter() - t0) / n
         print(
-            f"[3] real pipeline, {'TF32' if amp == 'off' else amp}: {e2e:.1f} ms/step -> "
+            f"[3] real pipeline, {'TF32' if amp == 'off' else f'{amp} ({scope})'}: {e2e:.1f} ms/step -> "
             f"{e2e * steps_epoch / 1000:.2f} s/epoch (workers alone {loader_ms:.1f} ms/batch)",
             flush=True,
         )
     a.amp = "off"
+    model.amp_scope = "all"
     amp_dtype, scaler = tc.setup_backends(a)
 
     # 4. one periodic evaluation: val prediction + scoring

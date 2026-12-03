@@ -178,6 +178,13 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   bf16 runs scored 0.1729 and 0.1727 (last-5 0.1736 both) vs 0.1690 in TF32, worse mainly on drone (0.278 vs
   0.269): rejected. (bf16 at 64 chunks scored 0.1686, one run.) Speed for reference: 0.73 s/epoch on 8 cores (the
   7 workers fall behind: 39 ms per 128-chunk batch), 0.69 on 12. Untested: bf16 for the CNN only, GRU in fp32.
+- **Seed noise is ~0.004 on val, not +-0.002 (2026-12-03).** fp32 at 128 chunks: 0.1690 (seed 0) vs 0.1730
+  (seed 1); bf16 except the GRU: 0.1696 vs 0.1778; drone AVE alone moves 0.266-0.298. Changing only the worker
+  count (data order) moved bf16 0.1729 -> 0.1727, so the seed's model init / dropout dominates. Paired by seed,
+  every bf16 scope is worse than fp32 (`--amp-scope`: all +0.0038, CNN only +0.0032, all but the GRU +0.0006 /
+  +0.0048), ~+0.003 on average at -18 to -28 % step time: bf16 rejected. Earlier single-run calls with gaps under
+  ~0.004 (64 vs 128 chunks, lr picks, EMA, 450 epochs) are not decisive. **Compare configs on >= 2 paired seeds
+  (`--seed`)**; submissions could average checkpoints of one run but not ensembles of seeds (rules).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

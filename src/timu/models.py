@@ -161,10 +161,14 @@ class ContextModel(nn.Module):
         seq: str = "gru",
         heads: int = 8,
         token_mix: str = "seq",
+        amp_scope: str = "all",
     ):
         super().__init__()
         self.n_phys, self.n_sub, self.in_ch, self.tokens, self.film = n_phys, n_sub, in_ch, tokens, film
         self.seq = seq
+        # Under autocast: "all" = mixed precision everywhere; "encoder" = only the CNN encoder, everything after
+        # it in fp32; "no-gru" = everywhere but the GRU. (bf16 everywhere cost ~0.004 val at 128 chunks.)
+        self.amp_scope = amp_scope
         self.token_mix = (
             token_mix  # "seq": tokens are sequence steps; "concat": mixed per second before the sequence
         )
@@ -212,6 +216,12 @@ class ContextModel(nn.Module):
         return f, sub, tok
 
     def _gru(self, h, lengths):
+        if self.amp_scope == "no-gru" and torch.is_autocast_enabled(h.device.type):
+            with torch.autocast(h.device.type, enabled=False):
+                return self._gru_inner(h.float(), lengths)
+        return self._gru_inner(h, lengths)
+
+    def _gru_inner(self, h, lengths):
         if self.seq != "gru":
             return self.attn(h, None if lengths is None or int(lengths.min()) >= h.shape[1] else lengths)
         if lengths is not None and int(lengths.min()) < h.shape[1]:
@@ -264,4 +274,8 @@ class ContextModel(nn.Module):
 
     def forward(self, x, lengths=None, phys=None):
         f, sub, tok = self.encode(x, with_sub=self.training)
+        if self.amp_scope == "encoder" and torch.is_autocast_enabled(x.device.type):
+            with torch.autocast(x.device.type, enabled=False):
+                f, phys, sub, tok = (None if t is None else t.float() for t in (f, phys, sub, tok))
+                return self.forward_features(f, lengths, phys, sub, tok)
         return self.forward_features(f, lengths, phys, sub, tok)

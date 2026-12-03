@@ -132,6 +132,12 @@ def parse(argv=None):
     p.add_argument(
         "--amp", choices=("off", "bf16", "fp16"), default="off", help="autocast precision for the model"
     )
+    p.add_argument(
+        "--amp-scope",
+        choices=("all", "encoder", "no-gru"),
+        default="all",
+        help="where --amp applies: everywhere, only the CNN encoder, or everywhere but the GRU",
+    )
     # validated on the A10G 2026-12-02 (same accuracy, 62 -> 23 min per 600 epochs with --chunks 32 --lr 1.4e-3)
     bool_opt = argparse.BooleanOptionalAction
     p.add_argument(
@@ -630,6 +636,7 @@ def build_model(a, feat):
         layers=getattr(a, "seq_layers", 2),
         heads=getattr(a, "heads", 8),
         token_mix=getattr(a, "token_mix", "seq"),
+        amp_scope=getattr(a, "amp_scope", "all"),
     )
 
 
