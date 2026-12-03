@@ -4,7 +4,8 @@ Same arguments as train_context.py, plus --steps. Measures
   1. batch production by the DataLoader workers alone (no GPU) and how many batches need GRU packing,
   2. GPU time per training step on pre-loaded batches (TF32; batches reversed = the old unsorted packing
      path; bf16 autocast), and 2b. the host<->device synchronisations left in a training step,
-  3. the real pipeline (workers + GPU) with 4 / 2 / 1 intra-op threads in the main process,
+  2c. the launch floor (step time at a 2-chunk batch ~ the CPU cost of launching one step),
+  3. the real pipeline (workers + GPU), TF32 and bf16 alternated,
   4. one periodic evaluation (val prediction + scoring), and
   5. the top CUDA kernels (torch.profiler).
 
@@ -127,9 +128,26 @@ def main():
         syncs.update(f"{Path(w.filename).name}:{w.lineno}" for w in ws if "synchroniz" in str(w.message))
     print(f"[2b] syncs in one full + one packed training step: {dict(syncs) or 'none'}", flush=True)
 
-    # 3. real pipeline (workers + GPU) at 4 / 2 / 1 intra-op threads in the main process
-    for threads in (4, 2, 1):
-        torch.set_num_threads(threads)
+    # 2c. launch floor: a 2-chunk batch leaves the GPU almost idle, so its step time ~ the CPU cost of
+    #     launching one step (forward, backward, optimiser)
+    tiny = [
+        tc.sample_batch(trajs, by_platform, np.random.default_rng(i), 2, a.L, a.shift, mean, std, feat, warp)
+        for i in range(8)
+    ]
+    for amp in ("off", "bf16"):
+        a.amp = amp
+        amp_dtype, scaler = tc.setup_backends(a)
+        m2 = copy.deepcopy(model0).to(dev).train()
+        o2 = torch.optim.AdamW(m2.parameters(), lr=a.lr, weight_decay=a.wd, fused=True)
+        ms = gpu_ms_per_step(m2, o2, tiny, a, dev, amp_dtype, scaler, n)
+        print(
+            f"[2c] launch floor ({'TF32' if amp == 'off' else amp}, 2 chunks): {ms:.1f} ms/step", flush=True
+        )
+
+    # 3. real pipeline (workers + GPU), TF32 and bf16 alternated so host drift cannot bias the comparison
+    for amp in ("off", "bf16", "off", "bf16"):
+        a.amp = amp
+        amp_dtype, scaler = tc.setup_backends(a)
         for _ in range(5):
             tc.train_step(model, opt, next(it), a, dev, amp_dtype, scaler)
         torch.cuda.synchronize()
@@ -139,10 +157,12 @@ def main():
         torch.cuda.synchronize()
         e2e = 1000 * (time.perf_counter() - t0) / n
         print(
-            f"[3] real pipeline, {threads} main threads: {e2e:.1f} ms/step -> {e2e * steps_epoch / 1000:.2f} s/epoch "
-            f"(GPU alone {res['TF32 + autotune']:.1f}, workers {loader_ms:.1f})",
+            f"[3] real pipeline, {'TF32' if amp == 'off' else amp}: {e2e:.1f} ms/step -> "
+            f"{e2e * steps_epoch / 1000:.2f} s/epoch (workers alone {loader_ms:.1f} ms/batch)",
             flush=True,
         )
+    a.amp = "off"
+    amp_dtype, scaler = tc.setup_backends(a)
 
     # 4. one periodic evaluation: val prediction + scoring
     from timu.metric import load_solution, score_detailed

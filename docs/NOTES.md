@@ -173,6 +173,11 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   CPU's kernel-launch speed, so only a same-container comparison can say whether bf16 is faster. Weight EMA
   (`--ema`, sync-free, off by default): no gain (0.1708 EMA vs 0.1703 raw at 450 epochs; OneCycle already anneals
   to ~0). 450 epochs: 0.1703, ~0.001 worse than the 600-epoch mean, within noise; 9.4 min.
+- **bf16 at 128 chunks (2026-12-03).** Same-container bench: real pipeline TF32 46.4 ms/step, bf16 33.5 (-28 %);
+  launch floor (2-chunk batch) 8.8 / 11.0 ms, so 128-chunk steps are GPU-bound, not launch-bound. But two 600-epoch
+  bf16 runs scored 0.1729 and 0.1727 (last-5 0.1736 both) vs 0.1690 in TF32, worse mainly on drone (0.278 vs
+  0.269): rejected. (bf16 at 64 chunks scored 0.1686, one run.) Speed for reference: 0.73 s/epoch on 8 cores (the
+  7 workers fall behind: 39 ms per 128-chunk batch), 0.69 on 12. Untested: bf16 for the CNN only, GRU in fp32.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
