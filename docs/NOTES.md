@@ -185,6 +185,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   +0.0048), ~+0.003 on average at -18 to -28 % step time: bf16 rejected. Earlier single-run calls with gaps under
   ~0.004 (64 vs 128 chunks, lr picks, EMA, 450 epochs) are not decisive. **Compare configs on >= 2 paired seeds
   (`--seed`)**; submissions could average checkpoints of one run but not ensembles of seeds (rules).
+  64 vs 128 chunks, paired: seed 0 0.1703 vs 0.1690, seed 1 0.1713 vs 0.1730 (means 0.1708 / 0.1710): equal, so
+  128 chunks at lr 4e-3 stays the standard (0.96 s/epoch, 10.5 min vs 1.09 s, 11.9 min). Speed work summary:
+  62 min (T4) -> 10.5 min per 600-epoch run; the step is GPU-bound in fp32 (47 ms, launch floor 9 ms).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
