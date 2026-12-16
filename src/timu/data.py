@@ -34,6 +34,7 @@ SPLITS = ("train", "val", "test")
 _DB_BLOCKS = ((43, 115), (115, 171), (171, 227), (227, 289))
 HOLDOUTS = {
     "racing": tuple(f"drone_train_{i:04d}" for i in range(27, 43)),
+    "slowA": tuple(f"drone_train_{i:04d}" for i in range(19)),  # drone-A slow family (0.008 m/s^2 accel step)
     **{f"dB{k}": tuple(f"drone_train_{i:04d}" for i in range(a, b)) for k, (a, b) in enumerate(_DB_BLOCKS)},
 }
 

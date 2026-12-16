@@ -274,6 +274,27 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   - Side lesson: drone-B generalisation across sessions is the real drone problem: removing a quarter of the
     sessions doubles to triples the held-out drone error. More session diversity (or augmentation that mimics
     unseen flight styles) matters more than post-hoc correction.
+- **Drone generalisation: where test drone error comes from (2026-12-16, CPU only; astra + sol consulted,
+  `~/panel-runs/20261216T125604Z-*`; scripts in `scripts/diag/`).**
+  - Test world-frame drones look like val, not like unseen environments: a label-free proxy (median relative
+    16-s world-fit residual, Spearman 0.73 with AVE over 285 recordings) is 0.142 on test, 0.157 on val and
+    0.33-0.47 for fold networks on held-out id blocks. The block holdouts (direction error 16-24 deg vs 3 on val)
+    measure unseen environments, which test does not have. Environment-invariance work (e.g. world-yaw
+    augmentation) is not where test error is.
+  - The worst val drones are the slow drone-A family (0.008 m/s^2 accelerometer step; train 0000-0018, val
+    0000-0004, test 0017 / 0034 / 0046 / 0060 / 0081; `HOLDOUTS["slowA"]`): AVE 0.47-0.80, predicted speed ~0.5x
+    (in-sample 0.99x, AVE 0.09). Not an input fingerprint (output unchanged under +-0.5 m/s^2 dither), not
+    extrapolation (val speeds inside the train range), not a velocity-level offset (a per-flight constant
+    world-frame offset removes 2-44 % of the squared error), but attenuated motion: predicted velocity changes
+    are 0.46-0.71x the true ones at 1 s (car / human / racing 0.9-1.0).
+  - It is information-limited: with gravity from the IMU alone (tilt error 1.4-1.6 deg) dead reckoning is off
+    0.44-0.49 m/s after 1 s, the same size as the family's typical velocity change (0.27-0.46 m/s per s), so
+    SNR ~1 and the Bayes-optimal shrinkage is ~0.5, which is what the network does. Across ~80 past runs (window
+    CNN, GRU, transformer, warp on/off, rotation aug, holdouts) slow-A AVE stays 0.63-0.77, speed ratio <= 0.73.
+    The physics estimator cannot fix it either (best 0.651 vs 0.657, same with GT gravity: the free accel bias
+    absorbs the attenuation); a linear rotor-drag readout is worse (0.53-0.88). Stopped.
+  - Side finding: IMU-trusting estimator settings (process sigma 0.03) help the racing drones a lot (val
+    0005-0008: 0.48 -> 0.37) but hurt slow-A, and the global val score is unchanged (0.1659 vs 0.1660).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
