@@ -215,6 +215,13 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
       fastest test flights are all public (742600), so this matters less for the private score.
     - The holdout is dominated by the orientation failure, so it is a poor proxy for test (test pitched IMUs
       are the same rig as train's). A usable variant keeps some pitched recordings in train.
+  - **Mount-rotation augmentation (2026-12-16, `--rot-p 0.3 --rot-max 45`, rot_s0 / rot_s1):** body-frame recordings
+    only (car/dog/human and drone-A, by `frame_from_motion`; world-frame drone-B cannot be re-mounted). Val 0.1725 /
+    0.1792 vs 0.1690 / 0.1730, paired +0.0035 / +0.0062 (car and drone worse): rejected. It does buy robustness
+    (`rot_check`, body-frame val with the IMU re-mounted; standard -> rot): pitch 45 car 0.57 -> 0.14, dog
+    0.37 -> 0.10, drone-A 1.42 -> 0.77; roll 45 similar; yaw 90 (outside the trained range) barely moves. Test
+    rigs are the train rigs, so the insurance is not worth +0.005 on val. The standard model is very
+    mount-sensitive (car 0.09 -> 0.57 m/s at a 45 deg pitch).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
