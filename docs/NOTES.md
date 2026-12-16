@@ -244,6 +244,8 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   - Zero-velocity anchoring: even the oracle only 0.1691 -> 0.1675.
   - Whole-recording (60 s) world fits for world-frame drones, also with a fitted gyro bias and a changing accel
     bias (`timu.physics.world_fit_full`, `scripts/world_fit_eval.py`): mean AVE .38-.49 vs network .20. Keep 16 s.
+  - Global output gain (all windows x k), checked in passing: x1.01 gives -0.001 / -0.0004 (net), -0.001 / -0.0007
+    (estC); x1.04 is worse. Not worth a tuned constant.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
