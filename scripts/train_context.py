@@ -34,7 +34,17 @@ import torch
 import torch.nn.functional as F
 
 from timu.augment import classify_frame, time_warp
-from timu.data import DATA_DIR, PLATFORMS, REPO, WIN, iter_trajs, load_index, load_traj, load_windows
+from timu.data import (
+    DATA_DIR,
+    PLATFORMS,
+    REPO,
+    WIN,
+    holdout_ids,
+    iter_trajs,
+    load_index,
+    load_traj,
+    load_windows,
+)
 from timu.integration import N_PHYS, N_PHYS_WORLD, StrapdownTrack, gravity_channels
 from timu.metric import format_report, load_solution, score_detailed
 from timu.models import ContextModel, adaptive_mean
@@ -157,6 +167,12 @@ def parse(argv=None):
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument(
+        "--exclude",
+        default=None,
+        help="train recordings kept out of training and scored as a second held-out set (a timu.data.HOLDOUTS "
+        "name or ids); pair with an --init trained with the same --exclude",
+    )
+    p.add_argument(
         "--ema",
         type=float,
         default=0.0,
@@ -239,14 +255,20 @@ def _cached(path, build):
     return obj
 
 
-def load_train_trajs(feat, splits=("train",), warp_platforms=()):
+def load_train_trajs(feat, splits=("train",), warp_platforms=(), exclude=()):
     key = "-".join(splits) + "_warp-" + "-".join(warp_platforms)
-    return _cached(_prep_cache("trajs", feat, key), lambda: _load_train_trajs(feat, splits, warp_platforms))
+    if exclude:
+        key += "_ex-" + hashlib.sha1(",".join(sorted(exclude)).encode()).hexdigest()[:8]
+    return _cached(
+        _prep_cache("trajs", feat, key), lambda: _load_train_trajs(feat, splits, warp_platforms, exclude)
+    )
 
 
-def _load_train_trajs(feat, splits=("train",), warp_platforms=()):
+def _load_train_trajs(feat, splits=("train",), warp_platforms=(), exclude=()):
     trajs = []
-    for _, platform, rows, z in (t for split in splits for t in iter_trajs(split)):
+    for tid, platform, rows, z in (t for split in splits for t in iter_trajs(split)):
+        if tid in exclude:
+            continue
         d = prep_traj(z["imu"], feat)
         d.update(vb=z["vel_body"].astype(np.float32), p=PLATFORMS.index(platform), n=len(rows))
         if (
@@ -461,14 +483,25 @@ def warp_check(model, feat, L, mean, std, speeds=WARP_SPEEDS):
     )
 
 
-def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header):
-    """Write val_pred.csv, test_submission.csv, report.txt and extra.json for the loaded (best) model."""
+def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header, ho=None):
+    """Write val_pred.csv, test_submission.csv, report.txt and extra.json for the loaded (best) model.
+
+    ho: (index, prepared inputs, solution) of the --exclude recordings, scored as a second held-out set."""
     Li = a.infer_L or a.L
     vpred, vdense = predict_split(model, iva, cva, Li, mean, std, mode="dense")
     vpred.to_csv(out / "val_pred.csv", index=False)
     d = score_detailed(vpred, sol)
     lines = [f"{header}\n{format_report(d)}\n"]
     extra = {"val_score": d["score"]}
+    if ho is not None:
+        hpred = predict_split(model, ho[0], ho[1], Li, mean, std)
+        hpred.to_csv(out / "holdout_pred.csv", index=False)
+        dh = score_detailed(hpred, ho[2])
+        extra.update(holdout_score=dh["score"], holdout_AVE=dh["AVE"], holdout_ATE20=dh["ATE20"])
+        pt = dh["per_traj"].set_index("traj_id")[["n_win", "AVE", "ATE20"]].round(4)
+        lines.append(
+            f"holdout --exclude {a.exclude} ({len(ho[0])} windows):\n{format_report(dh)}\n{pt.to_string()}\n"
+        )
     if not a.no_extras:
         if model.n_sub:
             sweep = {}
@@ -706,7 +739,10 @@ def main():
 
     warp_platforms = tuple(a.warp_platforms.split(",")) if a.warp_p > 0 else ()
 
-    trajs = load_train_trajs(feat, ("train", "val") if a.train_on_val else ("train",), warp_platforms)
+    exclude = holdout_ids(a.exclude)
+    trajs = load_train_trajs(
+        feat, ("train", "val") if a.train_on_val else ("train",), warp_platforms, exclude
+    )
     warp = (a.warp_p, a.warp_min, a.warp_max) if a.warp_p > 0 else None
     mirror_ids = tuple(PLATFORMS.index(q) for q in a.mirror_platforms.split(","))
     mirror = (a.mirror_p, mirror_ids) if a.mirror_p > 0 else None
@@ -721,6 +757,17 @@ def main():
     cva = prep_split(iva, Xva, feat)
     sol = load_solution("val")
     Li = a.infer_L or a.L
+    ho = None
+    if exclude:  # the held-out train recordings: a second held-out set, scored but never used to select
+        Xtr, itr = load_windows("train")
+        m = itr["traj_id"].isin(exclude).to_numpy()
+        iho = itr[m].reset_index(drop=True)
+        solho = load_solution("train")
+        ho = (
+            iho,
+            prep_split(iho, Xtr[m], feat),
+            solho[solho["traj_id"].isin(exclude)].reset_index(drop=True),
+        )
 
     dev = torch.device(a.device)
     model.to(dev)
@@ -768,6 +815,9 @@ def main():
             diag["val_raw"] = score_detailed(predict_split(model, iva, cva, Li, mean, std), sol, check=False)[
                 "score"
             ]
+        if ho is not None:
+            dh = score_detailed(predict_split(eval_model, ho[0], ho[1], Li, mean, std), ho[2], check=False)
+            diag.update(ho_score=dh["score"], ho_AVE=dh["AVE"], ho_ATE20=dh["ATE20"])
         row = {
             "epoch": ep,
             "train_ave": tot.item() / steps,
@@ -791,7 +841,17 @@ def main():
     model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
     held = "VAL WAS TRAINED ON (not held out), last epoch kept" if a.train_on_val else f"best epoch {best[1]}"
     final_eval(
-        model, a, feat, mean, std, out, iva, cva, sol, f"{a.name}: {held} of {a.epochs}, {n_params:,} params"
+        model,
+        a,
+        feat,
+        mean,
+        std,
+        out,
+        iva,
+        cva,
+        sol,
+        f"{a.name}: {held} of {a.epochs}, {n_params:,} params",
+        ho,
     )
 
 

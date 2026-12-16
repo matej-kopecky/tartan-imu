@@ -16,7 +16,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from timu.data import DATA_DIR, PLATFORMS, REPO, load_index, load_windows
+from timu.data import DATA_DIR, PLATFORMS, REPO, holdout_ids, load_index, load_windows
 from timu.metric import format_report, load_solution, score_detailed
 from timu.models import WindowModel
 
@@ -31,6 +31,11 @@ def parse():
     p.add_argument("--aux", type=float, default=0.0, help="weight of the platform-classification loss")
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--exclude",
+        default=None,
+        help="train recordings kept out of training: a timu.data.HOLDOUTS name or ids",
+    )
     return p.parse_args()
 
 
@@ -60,6 +65,11 @@ def main():
     (out / "config.json").write_text(json.dumps(vars(a), indent=2))
 
     Xtr, itr = load_windows("train")
+    keep = ~itr["traj_id"].isin(holdout_ids(a.exclude)).to_numpy()
+    Xtr, itr = (
+        Xtr[keep],
+        itr[keep].reset_index(drop=True),
+    )  # held-out recordings: no training, no normalisation
     Xva, iva = load_windows("val")
     Xte, ite = load_windows("test")
     mean = Xtr.mean((0, 1), keepdims=True)  # one global per-channel normalisation, no platform info
@@ -79,7 +89,10 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
     sol = load_solution("val")
-    print(f"{a.name}: {n_params:,} params, {steps} steps/epoch, train {len(itr)} val {len(iva)}", flush=True)
+    print(
+        f"{a.name}: {n_params:,} params, {steps} steps/epoch, train {len(itr)} ({(~keep).sum()} held out) val {len(iva)}",
+        flush=True,
+    )
 
     log, best = [], (np.inf, None)
     for ep in range(1, a.epochs + 1):

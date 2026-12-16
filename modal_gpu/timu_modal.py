@@ -31,9 +31,12 @@ image = (
     .pip_install("torch==2.15.0", "numpy==2.5.5", "pandas==3.1.1", "scipy==1.18.1", "pyarrow==26.0.1")
     .add_local_dir("src", f"{WS}/src", ignore=IGNORE)
     .add_local_dir("scripts", f"{WS}/scripts", ignore=IGNORE)
-    .add_local_file("experiments/window_cnn_aux/best.pt", f"{WS}/experiments/window_cnn_aux/best.pt")
-    .add_local_file("experiments/window_cnn_aux/norm.npz", f"{WS}/experiments/window_cnn_aux/norm.npz")
 )
+# encoder inits (--init): window_cnn_aux is the default; window_cnn_aux_ho was trained with --exclude racing
+for _init in ("window_cnn_aux", "window_cnn_aux_ho"):
+    if Path(f"experiments/{_init}/best.pt").exists():
+        for _f in ("best.pt", "norm.npz"):
+            image = image.add_local_file(f"experiments/{_init}/{_f}", f"{WS}/experiments/{_init}/{_f}")
 
 DEFAULT_RUNS = [
     "modal_dense_e100:--shift --dense 0.5 --epochs 100",

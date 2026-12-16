@@ -25,6 +25,23 @@ WIN = 200
 FS = 200.0
 SPLITS = ("train", "val", "test")
 
+# Train recordings that can be kept out of training and scored as a second held-out set (--exclude NAME).
+# racing: the racing-drone flights drone_train_0027-0042, eight physical flights x two IMUs (each pair stays
+# together). drone_train_0019-0026 (four more racing flights) stay in train, so the family is seen but these
+# flights are not, as on test. Val has only two racing flights (drone_val_0005-0008).
+HOLDOUTS = {"racing": tuple(f"drone_train_{i:04d}" for i in range(27, 43))}
+
+
+def holdout_ids(spec: str | None) -> tuple[str, ...]:
+    """--exclude value -> train traj_ids: a HOLDOUTS name or a comma-separated list of ids."""
+    if not spec:
+        return ()
+    ids = HOLDOUTS.get(spec) or tuple(s.strip() for s in spec.split(",") if s.strip())
+    missing = set(ids) - set(load_index("train")["traj_id"])
+    if missing:
+        raise ValueError(f"--exclude: not train trajectories: {sorted(missing)}")
+    return ids
+
 
 def traj_path(split: str, traj_id: str, platform: str | None = None) -> Path:
     if split == "test":
