@@ -82,6 +82,9 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
   A10G with the default 8 cores / 7 workers; host speed varies by up to ~25 %; `TIMU_GPU=A10G` forbids the L4 fallback for timing runs;
   add `--no-extras` for exploratory runs, `--train-on-val` for submission twins). `--group-size 2`
   runs two configs on one GPU (3 workers each; at 32 chunks 13 % cheaper per run, 1.5x slower each).
+  **Best model since 2026-12-16:** the standard recipe plus `--enc-arch dilated --init experiments/dil_win_aux`
+  (encoder init from `train_window.py --arch dilated --aux 0.1 --device cuda`; ship it with
+  `TIMU_INITS=dil_win_aux`), ~5.7 s/epoch, ~1 h and ~$1.2 per run on an A10G.
 - Kaggle GPU (fallback; the free queue has taken 35 min to 3.5 h to start): edit `RUNS` in `kaggle_gpu/kernel/run.py`, then `kaggle_gpu/build_code_dataset.sh version`
   (uploads src/, scripts/ and the encoder init as the private dataset `matjkopeck/tartan-imu-code`) and
   `kaggle kernels push -p kaggle_gpu/kernel`. Results: `kaggle kernels output matjkopeck/tartan-imu-gpu-runs

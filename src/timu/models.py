@@ -31,52 +31,80 @@ def _mean_matrix(t: int, k: int, device, dtype):
 
 
 class ResBlock1d(nn.Module):
-    def __init__(self, c_in: int, c_out: int, stride: int = 2, k: int = 5):
+    def __init__(self, c_in: int, c_out: int, stride: int = 2, k: int = 5, dilation: int = 1):
         super().__init__()
+        pad = dilation * (k // 2)
         self.body = nn.Sequential(
-            nn.Conv1d(c_in, c_out, k, stride=stride, padding=k // 2, bias=False),
+            nn.Conv1d(c_in, c_out, k, stride=stride, padding=pad, dilation=dilation, bias=False),
             nn.BatchNorm1d(c_out),
             nn.SiLU(),
-            nn.Conv1d(c_out, c_out, k, padding=k // 2, bias=False),
+            nn.Conv1d(c_out, c_out, k, padding=pad, dilation=dilation, bias=False),
             nn.BatchNorm1d(c_out),
         )
-        self.skip = nn.Sequential(
-            nn.Conv1d(c_in, c_out, 1, stride=stride, bias=False),
-            nn.BatchNorm1d(c_out),
-        )
+        if stride == 1 and c_in == c_out:
+            self.skip = nn.Identity()
+        else:
+            self.skip = nn.Sequential(
+                nn.Conv1d(c_in, c_out, 1, stride=stride, bias=False),
+                nn.BatchNorm1d(c_out),
+            )
         self.act = nn.SiLU()
 
     def forward(self, x):
         return self.act(self.body(x) + self.skip(x))
 
 
+# Encoder layouts. "base": the original 158K-parameter encoder (stem stride 2, 200 -> 13 steps).
+# "dilated": a wider trunk with dilated stride-1 blocks (stem stride 1, 200 -> 25 steps, ~1.2M parameters), the
+# layout of a top-10 team's masked-IMU-pretrained trunk. Each block is (c_out, stride, dilation).
+ENCODER_ARCHS = {
+    "base": {"stem": (32, 2), "blocks": ((48, 2, 1), (64, 2, 1), (96, 2, 1))},
+    "dilated": {
+        "stem": (64, 1),
+        "blocks": ((64, 1, 1), (96, 2, 1), (96, 1, 2), (128, 2, 2), (128, 1, 4), (192, 2, 4), (192, 1, 4)),
+    },
+}
+
+
 class WindowEncoder(nn.Module):
-    def __init__(self, channels=(32, 48, 64, 96), in_ch: int = 6):
+    def __init__(self, channels=(32, 48, 64, 96), in_ch: int = 6, arch: str = "base"):
         super().__init__()
-        c0 = channels[0]
+        if arch == "base":  # channels may be widened (--enc-width); the layout is the original one
+            c0, stem_stride = channels[0], 2
+            blocks = [ResBlock1d(a, b) for a, b in itertools.pairwise(channels)]
+            c_last = channels[-1]
+        else:
+            spec = ENCODER_ARCHS[arch]
+            c0, stem_stride = spec["stem"]
+            blocks, c = [], c0
+            for c_out, stride, dil in spec["blocks"]:
+                blocks.append(ResBlock1d(c, c_out, stride=stride, dilation=dil))
+                c = c_out
+            c_last = c
         self.stem = nn.Sequential(
-            nn.Conv1d(in_ch, c0, 7, stride=2, padding=3, bias=False),
+            nn.Conv1d(in_ch, c0, 7, stride=stem_stride, padding=3, bias=False),
             nn.BatchNorm1d(c0),
             nn.SiLU(),
         )
-        self.blocks = nn.Sequential(*[ResBlock1d(a, b) for a, b in itertools.pairwise(channels)])
-        self.out_dim = 2 * channels[-1]
+        self.blocks = nn.Sequential(*blocks)
+        self.c_last = c_last
+        self.out_dim = 2 * c_last
 
-    def feature_map(self, x):  # x: (B, 6, T) -> (B, C, T/16)
+    def feature_map(self, x):  # x: (B, in_ch, T) -> (B, C, T/16) for "base", (B, C, T/8) for "dilated"
         return self.blocks(self.stem(x))
 
     @staticmethod
     def pool(h):
         return torch.cat([h.mean(-1), h.amax(-1)], dim=1)
 
-    def forward(self, x):  # x: (B, 6, T) -> (B, 2C)
+    def forward(self, x):  # x: (B, in_ch, T) -> (B, 2C)
         return self.pool(self.feature_map(x))
 
 
 class WindowModel(nn.Module):
-    def __init__(self, channels=(32, 48, 64, 96), hidden: int = 64, n_platforms: int = 4):
+    def __init__(self, channels=(32, 48, 64, 96), hidden: int = 64, n_platforms: int = 4, arch: str = "base"):
         super().__init__()
-        self.encoder = WindowEncoder(channels)
+        self.encoder = WindowEncoder(channels, arch=arch)
         d = self.encoder.out_dim
         self.head = nn.Sequential(nn.Linear(d, hidden), nn.SiLU(), nn.Linear(hidden, 3))
         self.platform_head = nn.Linear(d, n_platforms)
@@ -162,6 +190,7 @@ class ContextModel(nn.Module):
         heads: int = 8,
         token_mix: str = "seq",
         amp_scope: str = "all",
+        enc_arch: str = "base",
     ):
         super().__init__()
         self.n_phys, self.n_sub, self.in_ch, self.tokens, self.film = n_phys, n_sub, in_ch, tokens, film
@@ -172,8 +201,8 @@ class ContextModel(nn.Module):
         self.token_mix = (
             token_mix  # "seq": tokens are sequence steps; "concat": mixed per second before the sequence
         )
-        self.encoder = WindowEncoder(channels, in_ch)
-        d, c = self.encoder.out_dim, channels[-1]
+        self.encoder = WindowEncoder(channels, in_ch, arch=enc_arch)
+        d, c = self.encoder.out_dim, self.encoder.c_last
         d_in = hidden if seq == "gru" else 2 * hidden  # the transformer works at the GRU's output width
         if tokens > 1:
             self.phase = nn.Parameter(torch.zeros(tokens, c))

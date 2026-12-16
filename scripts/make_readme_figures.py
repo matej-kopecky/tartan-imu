@@ -4,7 +4,7 @@
     uv run python scripts/make_readme_figures.py hero       # one figure
 
 hero          the longest validation recording of each platform, integrated from the network's velocity
-              (experiments/d_e600, trained on train only) with ground-truth orientation, as the metric does
+              (experiments/dilA_s0, trained on train only) with ground-truth orientation, as the metric does
 architecture  the model along the time axis of one recording
 ladder        private-leaderboard score after each idea (submissions/LOG.md)
 """
@@ -22,7 +22,7 @@ from matplotlib.patches import FancyArrowPatch, FancyBboxPatch, Rectangle
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "img"
-RUN = "d_e600"  # network trained on train only, so validation is held out
+RUN = "dilA_s0"  # the current network (dilated encoder), trained on train only, so validation is held out
 
 THEMES = {
     "light": {
@@ -210,6 +210,7 @@ STEPS = [  # (LOG.md row, label); each row's private score is read from the log
     (8, "FiLM conditioning, 4 tokens per second"),
     (9, "Physics readout: world-law fits, learned gate"),
     (11, "600 epochs, 6th place's drone smoother"),
+    (14, "Wider dilated encoder, 1.9 M parameters"),
 ]
 REFS = [(0.456, "organizers' baseline"), (0.171, "10th place"), (0.1234, "1st place")]
 
@@ -354,7 +355,9 @@ def architecture(theme: str, imu: np.ndarray, v: np.ndarray):
 
     # window encoder: 4 tokens per window
     y1 = -0.95
-    label(y1 + 0.26, "Window encoder", "gravity and strap-down features,\n1D CNN, 4 tokens per second")
+    label(
+        y1 + 0.26, "Window encoder", "gravity and strap-down features,\ndilated 1D CNN, 4 tokens per second"
+    )
     for k in range(W):
         down(k + 0.5, y0 - 0.52, y1 + 0.45)
         for j in range(4):

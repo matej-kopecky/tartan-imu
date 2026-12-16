@@ -5,6 +5,8 @@ config.json, log.csv (per epoch), best.pt, val_pred.csv, test_submission.csv, re
 
     uv run python scripts/train_window.py --name window_cnn
     uv run python scripts/train_window.py --name window_cnn_aux --aux 0.1   # + platform head
+    uv run python scripts/train_window.py --name dil_win_aux --aux 0.1 --arch dilated --device cuda
+    uv run python scripts/train_window.py --name ssl_dil_win --aux 0.1 --arch dilated --init experiments/ssl_dil
 """
 
 import argparse
@@ -31,6 +33,16 @@ def parse():
     p.add_argument("--aux", type=float, default=0.0, help="weight of the platform-classification loss")
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--arch", choices=("base", "dilated"), default="base", help="encoder layout (timu.models)")
+    p.add_argument("--device", default="cpu")
+    p.add_argument(
+        "--init",
+        default=None,
+        help="start the encoder from this run's weights (e.g. a pretrain_ssl.py run of the same --arch); 'none' = off",
+    )
+    p.add_argument(
+        "--workers", type=int, default=0, help="unused; accepted because the Modal launcher passes it"
+    )
     p.add_argument(
         "--exclude",
         default=None,
@@ -46,7 +58,8 @@ def to_tensor(X, mean, std):
 @torch.no_grad()
 def predict(model, X, bs=4096):
     model.eval()
-    return torch.cat([model(X[i : i + bs])[0] for i in range(0, len(X), bs)]).numpy()
+    dev = next(model.parameters()).device
+    return torch.cat([model(X[i : i + bs].to(dev))[0].cpu() for i in range(0, len(X), bs)]).numpy()
 
 
 def as_sub(idx, v):
@@ -84,7 +97,24 @@ def main():
     w = torch.from_numpy((1.0 / itr["platform"].map(counts)).to_numpy())
     steps = len(itr) // a.batch
 
-    model = WindowModel()
+    dev = torch.device(a.device)
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+    model = WindowModel(arch=a.arch)
+    if a.init and a.init != "none":
+        init = REPO / a.init
+        cfg = init / "config.json"  # older inits have none and use the base layout
+        init_arch = json.loads(cfg.read_text()).get("arch", "base") if cfg.exists() else "base"
+        if init_arch != a.arch:
+            raise SystemExit(f"--init {a.init} has encoder layout {init_arch!r}, --arch is {a.arch!r}")
+        sd = torch.load(init / "best.pt", map_location="cpu")
+        model.encoder.load_state_dict(
+            {k[len("encoder.") :]: v for k, v in sd.items() if k.startswith("encoder.")}
+        )
+        print(f"encoder initialised from {a.init}", flush=True)
+    model.to(dev)
+    Xtr_t, ytr, ptr = Xtr_t.to(dev), ytr.to(dev), ptr.to(dev)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
@@ -98,7 +128,7 @@ def main():
     for ep in range(1, a.epochs + 1):
         t0 = time.time()
         model.train()
-        draw = torch.multinomial(w, steps * a.batch, replacement=True).view(steps, a.batch)
+        draw = torch.multinomial(w, steps * a.batch, replacement=True).view(steps, a.batch).to(dev)
         tot = tot_v = 0.0
         for b in draw:
             v, logits = model(Xtr_t[b])
@@ -131,7 +161,7 @@ def main():
             best = (d["score"], ep)
             torch.save(model.state_dict(), out / "best.pt")
 
-    model.load_state_dict(torch.load(out / "best.pt"))
+    model.load_state_dict(torch.load(out / "best.pt", map_location=dev))
     vpred = as_sub(iva, predict(model, Xva_t))
     vpred.to_csv(out / "val_pred.csv", index=False)
     d = score_detailed(vpred, sol)

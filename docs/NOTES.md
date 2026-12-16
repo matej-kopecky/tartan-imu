@@ -294,6 +294,27 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     absorbs the attenuation); a linear rotor-drag readout is worse (0.53-0.88). Stopped.
   - Side finding: IMU-trusting estimator settings (process sigma 0.03) help the racing drones a lot (val
     0005-0008: 0.48 -> 0.37) but hurt slow-A, and the global val score is unchanged (0.1659 vs 0.1660).
+- **Wider dilated encoder and masked pre-training (2026-12-16; design and review consults with sol + astra).** `ENCODER_ARCHS["dilated"]` in `src/timu/models.py` (64->192 ch, dilations
+  2/4, 1.24M encoder params, 25 steps, receptive field ~683 samples so mostly padding; whole model 1.93M vs 775K).
+  Same recipe, 12K updates. Stop rule set beforehand: keep an arm only at >= 0.004 paired gain over two seeds.
+  - Supervised window init (`train_window.py --arch dilated --aux 0.1`, 20 epochs, val 0.359 vs 0.401 for the base
+    encoder) -> context val 0.1617 / 0.1582 vs 0.1690 / 0.1730: paired -0.011, bootstrap over recordings within
+    platform 90 % [-0.016, -0.007], every platform better on both seeds. Kept.
+  - Masked-IMU pre-training (`scripts/pretrain_ssl.py`: ~40 % hidden in 10-30-sample spans across all six axes,
+    masked Huber, train IMU only, 80 epochs) helps a window model (0.332 vs 0.359), but as a context init at 0.25x
+    encoder LR it gives 0.1641 / 0.1623 (-0.008), no better than from scratch (0.1635, one seed). Dropped.
+  - 1200 epochs on the base model: -0.003 on both seeds (bootstrap [-0.006, -0.000]); small, stackable.
+  - Physics readout on top still helps: 0.1567 / 0.1547 OOF.
+  - Train+val twin `dilA_tv` + readout (gate fitted on dilA_s0 val) + rotor drag (`scripts/apply_rotor_drag.py`,
+    byte-identical to the old submission on the old inputs): public 0.2836 -> **0.2503**, private 0.1580 ->
+    **0.15539** (would rank 4th of 132). About a quarter of the val gain reached private, three times it reached
+    public.
+  - Review (sol + astra): no bug affecting the results. Fixed four robustness gaps (dilated + `--enc-width` now
+    refused; window inits without config.json load as base; SSL val loss averaged over hidden samples; rotor-drag
+    apply checks proposal shape and window order). Checkpoint-selection check: the dilA gain is -0.0113 at the last
+    epoch and -0.0115 over the last 50 epochs vs -0.0111 at the best epoch, so no selection optimism. Untested:
+    which of width / depth / dilation carries the gain (the reviewers' control: same widths, dilation 1).
+    Both recommend dilA at 1200 epochs (24K updates) as the next run (~2 h, ~$2.5 train-only, more for the twin).
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

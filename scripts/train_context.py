@@ -128,6 +128,15 @@ def parse(argv=None):
         help="encoder channel multiplier (!= 1: encoder trained from scratch)",
     )
     p.add_argument(
+        "--enc-lr-mult", type=float, default=1.0, help="encoder peak learning rate as a fraction of --lr"
+    )
+    p.add_argument(
+        "--enc-arch",
+        choices=("base", "dilated"),
+        default="base",
+        help="encoder layout (timu.models.ENCODER_ARCHS); --init must be a window model of the same layout",
+    )
+    p.add_argument(
         "--seq", choices=("gru", "transformer"), default="gru", help="sequence model over the tokens"
     )
     p.add_argument("--seq-layers", type=int, default=2, help="GRU / transformer layers")
@@ -777,16 +786,26 @@ def build_model(a, feat):
         heads=getattr(a, "heads", 8),
         token_mix=getattr(a, "token_mix", "seq"),
         amp_scope=getattr(a, "amp_scope", "all"),
+        enc_arch=getattr(a, "enc_arch", "base"),
     )
 
 
 def init_model(a, feat):
     """Build the model and take the encoder + normalisation from --init (if given). Returns (model, mean, std)."""
+    if getattr(a, "enc_arch", "base") != "base" and a.enc_width != 1:
+        raise SystemExit("--enc-width scales only the base encoder; the dilated layout has fixed widths")
     model = build_model(a, feat)
-    if a.init:
+    if (
+        a.init and a.init != "none"
+    ):  # "none": train the encoder from scratch (the Modal launcher always passes --init)
         init = REPO / a.init
         norm = np.load(init / "norm.npz")
         mean, std = norm["mean"][0], norm["std"][0]
+        cfg = init / "config.json"  # window inits record their encoder layout; older ones have none ("base")
+        init_arch = json.loads(cfg.read_text()).get("arch", "base") if cfg.exists() else "base"
+        enc_arch = getattr(a, "enc_arch", "base")
+        if a.enc_width == 1 and init_arch != enc_arch:
+            raise SystemExit(f"--init {a.init} has encoder layout {init_arch!r}, the model {enc_arch!r}")
         if a.enc_width == 1:  # a wider encoder cannot take the small one's weights: it starts fresh
             sd = {
                 k[len("encoder.") :]: v
@@ -868,10 +887,20 @@ def main():
     dev = torch.device(a.device)
     model.to(dev)
     amp_dtype, scaler = setup_backends(a)
+    # --enc-lr-mult < 1: the (pretrained) encoder learns at a fraction of the peak rate, the rest at the full rate
+    mult = getattr(a, "enc_lr_mult", 1.0)
+    enc_params = list(model.encoder.parameters())
+    enc_ids = {id(q) for q in enc_params}
+    groups = [
+        {"params": enc_params, "lr": a.lr * mult},
+        {"params": [q for q in model.parameters() if id(q) not in enc_ids], "lr": a.lr},
+    ]
     opt = torch.optim.AdamW(
-        model.parameters(), lr=a.lr, weight_decay=a.wd, fused=bool(a.fused_adam) and dev.type == "cuda"
+        groups, lr=a.lr, weight_decay=a.wd, fused=bool(a.fused_adam) and dev.type == "cuda"
     )
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps, pct_start=0.1)
+    sched = torch.optim.lr_scheduler.OneCycleLR(
+        opt, max_lr=[a.lr * mult, a.lr], total_steps=a.epochs * steps, pct_start=0.1
+    )
     ema = WeightEMA(model, a.ema) if a.ema > 0 else None
     eval_model = ema.model if ema is not None else model  # the weights that are scored, kept and submitted
     n_params = sum(p.numel() for p in model.parameters())

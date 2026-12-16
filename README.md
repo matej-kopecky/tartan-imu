@@ -7,7 +7,7 @@ Kaggle [TartanIMU Challenge](https://www.kaggle.com/competitions/tartan-imu-chal
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/hero-dark.svg">
-  <img alt="Four top-down paths, one per platform: the path integrated from the network's predicted velocity follows the ground-truth path closely. Car: 1,047 m in 34 minutes, 6.0 m RMS error. Robot dog: 1,088 m in 28 minutes, 4.3 m. Drone: 251 m in 1 minute, 2.6 m. Person walking: 674 m in 22 minutes, 4.1 m." src="docs/img/hero-light.svg" width="100%">
+  <img alt="Four top-down paths, one per platform: the path integrated from the network's predicted velocity follows the ground-truth path closely. Car: 1,047 m in 34 minutes, 3.3 m RMS error. Robot dog: 1,088 m in 28 minutes, 2.4 m. Drone: 251 m in 1 minute, 1.7 m. Person walking: 674 m in 22 minutes, 3.9 m." src="docs/img/hero-light.svg" width="100%">
 </picture>
 
 <sub>The longest validation recording of each platform, held out from training. The violet path is the network's
@@ -22,17 +22,17 @@ travelled.</sub>
 | | Private score (lower is better) |
 |:--|--:|
 | 1st place | 0.123 |
-| **This model** | **0.158**, would place **7th of 132** |
+| **This model** | **0.155**, would place **4th of 132** |
 | 10th place | 0.171 |
 | Organizers' baseline | 0.456 |
 
 I joined after the deadline, so this is a late submission: Kaggle scores it on the hidden test set but does not
 rank it.
 
-- **One network of 775 K parameters** for four very different bodies. The test set does not say which body a
+- **One network of 1.9 M parameters** for four very different bodies. The test set does not say which body a
   recording comes from.
-- **From 0.434 to 0.158 in ten measured steps**, each one a scored submission ([below](#what-each-idea-bought)).
-- **Training runs went from 62 to 10.5 minutes** after profiling (a T4 to A10G move plus code changes).
+- **From 0.434 to 0.155 in eleven measured steps**, each one a scored submission ([below](#what-each-idea-bought)).
+- **Training runs went from 62 to 10.5 minutes** after profiling (a T4 to A10G move plus code changes). The final model, with its wider encoder, takes about an hour.
 - **Two negative results with evidence**: a validation leak caught before it reached a submission, and an error
   source shown to sit at the information limit of the sensor.
 
@@ -61,6 +61,9 @@ stops and starts again.</sub>
 - **Context is the biggest lever.** One window alone is ambiguous: moving at constant velocity and standing still
   look the same to an accelerometer. A bidirectional GRU that reads a minute of the same recording cut the score by
   a quarter in one step.
+- **A wide window encoder.** A dilated 1D CNN (64 to 192 channels, 1.2 M parameters) turns each window into 4
+  tokens. It is trained on single windows first, then fine-tuned inside the full model. Replacing a 145 K-parameter
+  encoder with it gained 0.011 on validation, on both seeds and on every platform.
 - **Physics as input.** Each window carries its gravity direction and strap-down integrals in the body and world
   frames, so the network does not have to rediscover rigid-body kinematics.
 - **Augmentation that respects physics.** Drone flights are time-warped by 0.8 to 2x, which scales angular rate,
@@ -75,11 +78,11 @@ stops and starts again.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/ladder-dark.svg">
-  <img alt="Private-leaderboard score after each idea, from 0.434 for a per-window CNN down to 0.158. The biggest steps: bidirectional GRU over 64 s (minus 0.109), world-frame features with gravity and drone time warp (minus 0.045), longer GPU training (minus 0.036)." src="docs/img/ladder-light.svg" width="100%">
+  <img alt="Private-leaderboard score after each idea, from 0.434 for a per-window CNN down to 0.155. The biggest steps: bidirectional GRU over 64 s (minus 0.109), world-frame features with gravity and drone time warp (minus 0.045), longer GPU training (minus 0.036)." src="docs/img/ladder-light.svg" width="100%">
 </picture>
 
 Every bar is a scored late submission, so each step is measured on the hidden test set, not only on validation.
-The full trail of 85 experiments, including the ones that did not work, is in
+The full trail of 93 experiments, including the ones that did not work, is in
 [`experiments/README.md`](experiments/README.md) and [`docs/NOTES.md`](docs/NOTES.md).
 
 ## Findings
@@ -96,6 +99,12 @@ dedicated physics estimator all stayed in the same band, so I stopped there inst
 
 **Validation gains do not always transfer.** A per-recording physics estimator improved validation by 0.003 on
 three different networks and the public test score from 0.284 to 0.278, but left the private score unchanged.
+The wider encoder kept about a quarter of its 0.011 validation gain on the private test set, while the public
+score improved by 0.033.
+
+**Self-supervised pre-training helped only on its own.** Pre-training the encoder to fill in hidden stretches of
+the IMU signal, without labels, made it a better stand-alone window model (0.359 to 0.332). Inside the full model
+it did no better than training the encoder from scratch, and plain supervised pre-training won.
 
 ## Engineering
 
@@ -122,8 +131,8 @@ the agent's working guide for this repository, and the notes credit ideas that c
 uv sync                          # Python 3.12, CPU PyTorch for local work
 scripts/download_data.sh         # competition data -> data/raw (accept the rules on Kaggle first)
 scripts/clone_external.sh        # organizers' baseline code and metric -> external/
-uv run python scripts/train_window.py --name window_cnn_aux --aux 0.1    # encoder init, 20 epochs, CPU
-uv run python scripts/train_context.py --name run1 --init experiments/window_cnn_aux \
+uv run python scripts/train_window.py --name win_dil --arch dilated --aux 0.1 --device cuda  # encoder init
+uv run python scripts/train_context.py --name run1 --enc-arch dilated --init experiments/win_dil \
     --shift --dense 0.5 --traj-uniform --phys-world --grav --L 32 --infer-L 64 --dropout 0.3 --wd 0.1 \
     --warp-p 0.5 --warp-min 0.8 --warp-max 2.0 --film --tokens 4 --chunks 128 --lr 4e-3 --epochs 600
 uv run python scripts/physics_readout.py --val-run experiments/run1     # physics post-processing on val
