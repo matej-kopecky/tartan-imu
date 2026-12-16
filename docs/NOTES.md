@@ -200,6 +200,21 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   - `--loss-norm chunk` (every chunk weighs the same; the pooled mean down-weights short and fast-warped drone
     chunks: 25 % of train drone flights are under 32 s): val worse, paired +0.0018 / +0.0041, drone AVE up.
     It targets fast test drones that val lacks, so re-judge it on the racing-family holdout.
+  - **Racing holdout (2026-12-16, `--exclude racing` = `drone_train_0027-0042`, 8 flights x 2 IMUs, 598 windows;
+    encoder init `window_cnn_aux_ho` trained without them).** Standard recipe, seeds 0/1, holdout score (drone only):
+    base 2.587 / 2.694, `--loss-norm chunk` 2.603 / 2.632, `--warp-max 3.0` 2.622 / 2.630: all within seed noise,
+    so neither idea is confirmed; both stay off. What the holdout shows instead:
+    - **Unseen mounting orientation collapses.** The racing rig's second IMU is pitched ~45 deg (accelerometer tilt
+      44-48 deg). All five pitched train recordings (0029, 0031, 0033, 0035, 0041) fall in the holdout, so these
+      models never saw one: on them they predict 13-18 % of the true speed (AVE 4.3-4.5 m/s), and on val's two
+      pitched recordings (drone_val_0005, 0007) AVE 5.2 / 2.5 vs 0.54 / 0.47 for the standard model, which has
+      seen them. Hence val +0.045 (0.214 / 0.219 vs 0.169 / 0.173) from removing 0.7 % of the training windows.
+      The network has no rotation invariance; a mounting rotation not in train would break it the same way.
+    - **Speed saturation on unseen fast flights.** Level-IMU flights at 5.5-7.9 m/s mean (0037-0040, 0042):
+      speed ratio 0.55-0.60, also with warp up to 3x. Time-warping slower flights does not teach it. The four
+      fastest test flights are all public (742600), so this matters less for the private score.
+    - The holdout is dominated by the orientation failure, so it is a poor proxy for test (test pitched IMUs
+      are the same rig as train's). A usable variant keeps some pitched recordings in train.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
