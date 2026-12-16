@@ -34,22 +34,22 @@ for split in ("train", "val"):
         crab = np.degrees(np.abs(np.arctan2(hx[:, 0] * vh[:, 1] - hx[:, 1] * vh[:, 0], (hx * vh).sum(1))))[m]
         src = vp if split == "val" else preds
         P = np.array([src.get(w, [np.nan] * 3) for w in r.window_id])
-        row = dict(
-            split=split,
-            block=(
+        row = {
+            "split": split,
+            "block": (
                 "val"
                 if split == "val"
                 else f"dB{next(i for i, (a, b) in enumerate(((43, 115), (115, 171), (171, 227), (227, 289))) if a <= int(tid[-4:]) < b)}"
             ),
-            tid=tid,
-            n=n,
-            speed=sp.mean(),
-            vmax=np.percentile(sp, 95),
-            yawrate=np.degrees(np.abs(zz["imu"][:, 5]).mean()),
-            crab_med=np.median(crab) if m.any() else np.nan,
-            frac_sideways=np.mean(crab > 45) if m.any() else np.nan,
-            vz_frac=np.abs(G[:, 2]).mean() / max(sp.mean(), 1e-6),
-        )
+            "tid": tid,
+            "n": n,
+            "speed": sp.mean(),
+            "vmax": np.percentile(sp, 95),
+            "yawrate": np.degrees(np.abs(zz["imu"][:, 5]).mean()),
+            "crab_med": np.median(crab) if m.any() else np.nan,
+            "frac_sideways": np.mean(crab > 45) if m.any() else np.nan,
+            "vz_frac": np.abs(G[:, 2]).mean() / max(sp.mean(), 1e-6),
+        }
         if np.isfinite(P).all():
             e = P - G
             ps = np.linalg.norm(P, axis=1)

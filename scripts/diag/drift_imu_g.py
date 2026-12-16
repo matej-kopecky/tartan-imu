@@ -31,7 +31,7 @@ for split in ("train", "val"):
         vm = zz["vel_body"][mids].astype(float)
         G = r[["vx", "vy", "vz"]].to_numpy()
         acc = np.linalg.norm(np.diff(G, axis=0), axis=1).mean()  # typical |dv| per second (signal size)
-        row = dict(fam=f"{fam}_{split}", tilt_err_deg=np.median(tilt), dv_per_s=acc)
+        row = {"fam": f"{fam}_{split}", "tilt_err_deg": np.median(tilt), "dv_per_s": acc}
         for gname, g in (("gt", g_gt), ("imu", g_imu)):
             errs = {h: [] for h in H}
             for k0 in range(0, n - max(H) - 1, 2):

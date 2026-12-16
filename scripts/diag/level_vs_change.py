@@ -27,13 +27,13 @@ for tid, plat, r, zz in iter_trajs("val"):
     c = ew.mean(0)
     Pc = P - np.einsum("kji,j->ki", R, c)  # remove the constant world offset (R^T c)
     gw, pw = np.einsum("kij,kj->ki", R, G), np.einsum("kij,kj->ki", R, P)
-    row = dict(
-        tid=tid,
-        AVE=np.linalg.norm(P - G, axis=1).mean(),
-        AVE_offset=np.linalg.norm(Pc - G, axis=1).mean(),
-        frac_const=(c @ c) / np.mean(np.sum(ew**2, 1)),
-        gt_speed=np.linalg.norm(G, axis=1).mean(),
-    )
+    row = {
+        "tid": tid,
+        "AVE": np.linalg.norm(P - G, axis=1).mean(),
+        "AVE_offset": np.linalg.norm(Pc - G, axis=1).mean(),
+        "frac_const": (c @ c) / np.mean(np.sum(ew**2, 1)),
+        "gt_speed": np.linalg.norm(G, axis=1).mean(),
+    }
     for h in (1, 2, 4, 8):
         if n <= h + 2:
             continue
