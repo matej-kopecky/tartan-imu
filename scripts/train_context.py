@@ -94,6 +94,13 @@ def parse(argv=None):
         "--warp-platforms", default="drone", help="comma-separated platforms eligible for time warp"
     )
     p.add_argument(
+        "--warp-frame",
+        choices=("gravity", "motion"),
+        default="gravity",
+        help="sensor-frame label for the warp's gravity reaction: gravity-only check (calls 19 level body-frame "
+        "racing IMUs world) or the motion check (timu.augment.frame_from_motion)",
+    )
+    p.add_argument(
         "--mirror-p",
         type=float,
         default=0.0,
@@ -281,20 +288,25 @@ def _load_train_trajs(feat, splits=("train",), warp_platforms=(), exclude=()):
             continue
         d = prep_traj(z["imu"], feat)
         d.update(vb=z["vel_body"].astype(np.float32), p=PLATFORMS.index(platform), n=len(rows))
-        # body-frame sensor (mount rotation is exact): every car/dog/human, drones only by the motion check
-        d["rot_ok"] = (
-            platform != "drone" or frame_from_motion(z["imu"], z["quat"], z["ts"], z["vel_body"]) == "body"
+        # sensor frame from motion: every car/dog/human is body-frame; drones by gyro + accelerometer vs GT motion
+        mframe = (
+            frame_from_motion(z["imu"], z["quat"], z["ts"], z["vel_body"]) if platform == "drone" else "body"
         )
+        d["rot_ok"] = mframe == "body"  # mount rotation is exact only for a body-frame sensor
         if (
             platform in warp_platforms
         ):  # GT attitude and sensor law, only to synthesise warped training chunks
-            d.update(quat=z["quat"].astype(np.float32), frame=classify_frame(z["imu"], z["quat"]))
+            gframe = classify_frame(z["imu"], z["quat"])
+            # frame: gravity-only check (misses level body-frame racing IMUs); mframe: motion check, else gravity
+            d.update(quat=z["quat"].astype(np.float32), frame=gframe, mframe=mframe or gframe)
         trajs.append(d)
     return trajs
 
 
-def warped_chunk(t, rng, L, wmin, wmax, feat):
+def warped_chunk(t, rng, L, wmin, wmax, feat, frame_key="frame"):
     """Replay a random stretch of trajectory t at a random speed s (log-uniform in [wmin, wmax]).
+
+    frame_key: which sensor-frame label sets the gravity reaction ("frame" gravity-only, "mframe" motion check).
 
     Returns (prepared inputs of the warped stretch, its velocity, m windows) or None if t is too short.
     Strap-down features and gravity channels are recomputed on the warped signal.
@@ -307,7 +319,7 @@ def warped_chunk(t, rng, L, wmin, wmax, feat):
     need = int(np.ceil((m * WIN - 1) * s)) + 2
     a = int(rng.integers(0, N - need + 1))
     imu, vel = time_warp(
-        t["raw"][a : a + need], t["vb"][a : a + need], t["quat"][a : a + need], s, t["frame"]
+        t["raw"][a : a + need], t["vb"][a : a + need], t["quat"][a : a + need], s, t[frame_key]
     )
     return prep_traj(imu[: m * WIN], feat), vel[: m * WIN], m
 
@@ -332,7 +344,7 @@ def rotate_mount(raw, R):
 
 
 def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=None, mirror=None, rot=None):
-    """warp: None or (p, wmin, wmax); applies to trajectories loaded with quat/frame (see load_train_trajs).
+    """warp: None or (p, wmin, wmax, frame key); applies to trajectories loaded with quat/frame (see load_train_trajs).
     mirror: None or (p, platform indices): the chunk is rotated 180 deg about the body z axis (exact for body-frame
     sensors: accel, gyro and velocity x/y change sign); features are recomputed on the rotated signal.
     rot: None or (p, max angle in rad): random mount rotation of unwarped, unmirrored chunks of body-frame
@@ -347,7 +359,7 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=Non
         t = trajs[ids[rng.choice(len(ids), p=prob)]]
         w = None
         if warp and "quat" in t and rng.random() < warp[0]:
-            w = warped_chunk(t, rng, L, warp[1], warp[2], feat)
+            w = warped_chunk(t, rng, L, warp[1], warp[2], feat, warp[3])
         if w is not None:
             dw, vb, m = w
             xi, ph = windows(dw, 0, m, mean, std)
@@ -816,7 +828,11 @@ def main():
     trajs = load_train_trajs(
         feat, ("train", "val") if a.train_on_val else ("train",), warp_platforms, exclude
     )
-    warp = (a.warp_p, a.warp_min, a.warp_max) if a.warp_p > 0 else None
+    warp = (
+        (a.warp_p, a.warp_min, a.warp_max, "mframe" if a.warp_frame == "motion" else "frame")
+        if a.warp_p > 0
+        else None
+    )
     mirror_ids = tuple(PLATFORMS.index(q) for q in a.mirror_platforms.split(","))
     mirror = (a.mirror_p, mirror_ids) if a.mirror_p > 0 else None
     rot = (a.rot_p, np.radians(a.rot_max)) if a.rot_p > 0 else None
