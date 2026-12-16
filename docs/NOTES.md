@@ -244,6 +244,9 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   - Zero-velocity anchoring: even the oracle only 0.1691 -> 0.1675.
   - Whole-recording (60 s) world fits for world-frame drones, also with a fitted gyro bias and a changing accel
     bias (`timu.physics.world_fit_full`, `scripts/world_fit_eval.py`): mean AVE .38-.49 vs network .20. Keep 16 s.
+  - Test (`scripts/apply_estimator.py` on the 0.1580 submission, 47 body-frame test recordings, the 5 rotor-drag
+    recordings left alone): public 0.28358 -> 0.27822, private 0.15800 -> 0.15847. Val -0.003 on three networks
+    (c128_lr4, c128_lr4_s1, d_e600; order vs the gate irrelevant: 0.1653 / 0.1654) became a public-only gain.
   - Global output gain (all windows x k), checked in passing: x1.01 gives -0.001 / -0.0004 (net), -0.001 / -0.0007
     (estC); x1.04 is worse. Not worth a tuned constant.
 - **Near-repeat trajectories inside a split: recording-grouped CV on val overstates post-hoc models (2026-12-16).**
@@ -292,6 +295,7 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
 | d_e600_tv + physics readout | (OOF 0.1685) | 0.29199 | 0.16377 | 8 |
 | d_e600_tv + physics readout + smoother without drag | 0.16405 | 0.29007 | 0.15868 | 7 |
 | d_e600_tv + physics readout + rotor drag | (OOF 0.16256) | 0.28358 | **0.15800** | **7** |
+| same + physics estimator on body-frame recordings (2026-12-16) | (d_e600 val -0.0031) | 0.27822 | 0.15847 | 7 |
 | organizers' baseline | — | 0.637 | 0.456 | — |
 
 Final private LB: #1 0.1234, #10 0.171, median 0.300. Private sat +0.026/+0.026/+0.032 above val, then

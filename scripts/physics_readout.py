@@ -165,6 +165,9 @@ def main():
         "--L", type=int, default=16, help="fit horizon in windows (seconds); 0 = the whole recording"
     )
     ap.add_argument("--stride", type=int, default=0, help="chunk stride (default L/2)")
+    ap.add_argument(
+        "--save-oof", default=None, help="write the chosen gate's OOF val predictions to this CSV"
+    )
     a = ap.parse_args()
     L = a.L or 10**6
     stride = a.stride or max(1, L // 2)
@@ -231,6 +234,10 @@ def main():
         g = fit_gate(Frec[tr], np.stack([pred, pW], 1)[tr], true[tr], wts[tr])
         oof[te] = g(Frec[te], np.stack([pred, pW], 1)[te])[0]
     print(f"  {'gate {net, world} + recording features (OOF)':26s} {score(oof)[0]:.4f}  {score(oof)[1]}")
+    if a.save_oof:
+        pd.DataFrame(
+            {"window_id": idx["window_id"].to_numpy(), "vx": oof[:, 0], "vy": oof[:, 1], "vz": oof[:, 2]}
+        ).to_csv(a.save_oof, index=False, float_format="%.5f")
 
     if a.apply_test:
         gate = fit_gate(Frec, np.stack([pred, pW], 1), true, wts)
