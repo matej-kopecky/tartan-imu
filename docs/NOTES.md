@@ -222,6 +222,11 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     0.37 -> 0.10, drone-A 1.42 -> 0.77; roll 45 similar; yaw 90 (outside the trained range) barely moves. Test
     rigs are the train rigs, so the insurance is not worth +0.005 on val. The standard model is very
     mount-sensitive (car 0.09 -> 0.57 m/s at a 45 deg pitch).
+  - **Warp frame fix (2026-12-16, `--warp-frame motion`, wf_s0 / wf_s1):** the gravity-only `classify_frame` calls 19
+    level body-frame racing IMUs world-frame, so their warped accel missed the body law by 5-25 m/s^2 at s 1.6-2
+    (0.7-10 with the motion label). Val 0.1655 / 0.1766 vs 0.1690 / 0.1730: mean 0.1710 both, a wash. Val racing
+    recordings did not improve (drone_val_0007 / 0008 worse at both seeds, 4 recordings only). Physically right
+    but no measurable gain: the default stays `gravity` so the recipe is unchanged.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
