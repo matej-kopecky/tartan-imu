@@ -1,6 +1,7 @@
 # TartanIMU Challenge (Kaggle, IROS 2026) — workspace
 
-Private personal project (no Artifacts, local files only). Kaggle slug `tartan-imu-challenge-iros2026`.
+Personal project, public repo (agent rule: no claude.ai Artifacts or Docs, local files only). Kaggle slug
+`tartan-imu-challenge-iros2026`. Private workspace notes (hardware, billing, accounts): `CLAUDE.local.md` (gitignored).
 
 ## Status
 
@@ -53,8 +54,8 @@ scripts/calibrate_solution.py  choose per-window solution convention, print val 
 scripts/submit.sh           validate + submit + log a CSV
 scripts/fetch_discussions.py   refresh docs/discussions/ (run with the kaggle tool's python)
 scripts/clone_external.sh   re-create external/
-docs/competition/           overview, data, evaluation, rules pages (fetched 2026-11-23)
-docs/discussions/           all 16 forum threads + DIGEST.md (solution writeups, host rulings)
+docs/competition/           overview, data, evaluation, rules pages (local copies, gitignored; fetched 2026-11-23)
+docs/discussions/           DIGEST.md + index with links (tracked); the 16 thread copies are local, gitignored
 docs/NOTES.md               working notes: findings, ideas, what was tried
 experiments/README.md       experiment log (val score per run); run outputs in experiments/<name>/ (gitignored)
 submissions/                every CSV sent to Kaggle + LOG.md

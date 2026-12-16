@@ -153,8 +153,7 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   (+4 cores is ~13 % of the hourly price). Now the Modal default (`TIMU_CPU=8`, workers = cores - 1). GPU profile
   (bf16): GRU fwd+bwd 34 % of kernel time, convs ~21 %, BatchNorm bwd 9 %, adaptive_avg_pool1d bwd 9 % (now a
   matmul, `models.adaptive_mean`); kernels add up to ~24 ms of the 34 ms step, the rest is launch gaps.
-- **No host<->device syncs in the step (2026-12-03).** Ideas from sol, astra, Fable 5.2 and Gemini (answers in
-  `~/panel-runs/20261203T092831Z-*`). Every 64-chunk batch holds a short chunk, so every step packed the GRU input
+- **No host<->device syncs in the step (2026-12-03).** Ideas from sol, astra, Fable 5.2 and Gemini. Every 64-chunk batch holds a short chunk, so every step packed the GRU input
   with `enforce_sorted=False`, which permutes the batch with index tensors copied host->device and back: two
   stream syncs per step. FiLM copied `lengths` with a blocking copy: a third. Fixes: the sampler sorts chunks
   longest-first (`enforce_sorted=True`), FiLM copies non-blocking, val prediction copies once per trajectory,
@@ -188,7 +187,7 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   64 vs 128 chunks, paired: seed 0 0.1703 vs 0.1690, seed 1 0.1713 vs 0.1730 (means 0.1708 / 0.1710): equal, so
   128 chunks at lr 4e-3 stays the standard (0.96 s/epoch, 10.5 min vs 1.09 s, 11.9 min). Speed work summary:
   62 min (T4) -> 10.5 min per 600-epoch run; the step is GPU-bound in fp32 (47 ms, launch floor 9 ms).
-- **Accuracy panel, round 1 (2026-12-03).** Ideas from sol, astra and Fable 5.2 (`~/panel-runs/20261203T122331Z-*`):
+- **Accuracy panel, round 1 (2026-12-03).** Ideas from sol, astra and Fable 5.2:
   longer physics-fit horizon, a racing-family holdout (`drone_train_0000-0042`) as a test-like check, rotor drag
   inside the network, per-chunk loss averaging, an ATE-aware fine-tune in GT-rotated coordinates, fitting the
   readout on cross-fitted predictions of all 475 recordings. Tested so far (two seeds each):
@@ -228,7 +227,7 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     recordings did not improve (drone_val_0007 / 0008 worse at both seeds, 4 recordings only). Physically right
     but no measurable gain: the default stays `gravity` so the recipe is unchanged.
 - **Per-recording physics estimator (2026-12-16, `src/timu/estimator.py`, `scripts/estimator_eval.py`; design and
-  review by gpt-6.3-astra + gpt-6.2-sol, `~/panel-runs/20261216T101258Z-*`, `20261216T104019Z-*`).** Whole-recording
+  review by gpt-6.3-astra + gpt-6.2-sol).** Whole-recording
   sparse least squares on body-frame recordings (raw-IMU rule: gyro 2nd-difference noise floor > 0.003 rad/s; val:
   all car/dog/human + drone_val_0000-0008): v_k, g_k per window with exact window-mean factors, gyro transport,
   accel bias. Setting C (sigma meas 0.05, v 0.1/step, g 0.02, g0 1.0, ba 0.02; chosen on c128_lr4 val in-sample,
@@ -274,8 +273,8 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
   - Side lesson: drone-B generalisation across sessions is the real drone problem: removing a quarter of the
     sessions doubles to triples the held-out drone error. More session diversity (or augmentation that mimics
     unseen flight styles) matters more than post-hoc correction.
-- **Drone generalisation: where test drone error comes from (2026-12-16, CPU only; astra + sol consulted,
-  `~/panel-runs/20261216T125604Z-*`; scripts in `scripts/diag/`).**
+- **Drone generalisation: where test drone error comes from (2026-12-16, CPU only; astra + sol consulted;
+  scripts in `scripts/diag/`).**
   - Test world-frame drones look like val, not like unseen environments: a label-free proxy (median relative
     16-s world-fit residual, Spearman 0.73 with AVE over 285 recordings) is 0.142 on test, 0.157 on val and
     0.33-0.47 for fold networks on held-out id blocks. The block holdouts (direction error 16-24 deg vs 3 on val)

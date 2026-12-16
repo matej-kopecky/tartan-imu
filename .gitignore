@@ -33,3 +33,9 @@ kaggle.json
 # Generated report (rebuild with scripts/make_report.py)
 /reports/
 /build/
+
+# local copies of other people's text (Kaggle pages, forum threads): refetch, don't publish
+docs/competition/
+docs/discussions/[0-9]*.md
+# private workspace notes
+CLAUDE.local.md
