@@ -33,7 +33,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from timu.augment import classify_frame, time_warp
+from timu.augment import classify_frame, frame_from_motion, time_warp
 from timu.data import (
     DATA_DIR,
     PLATFORMS,
@@ -101,6 +101,16 @@ def parse(argv=None):
     )
     p.add_argument(
         "--mirror-platforms", default="car,dog", help="platforms eligible for the 180 deg rotation"
+    )
+    p.add_argument(
+        "--rot-p",
+        type=float,
+        default=0.0,
+        help="probability to rotate a chunk's IMU mount (sensor axes and target velocity) by a random rotation; "
+        "only recordings with a body-frame sensor (0 = off)",
+    )
+    p.add_argument(
+        "--rot-max", type=float, default=45.0, help="mount rotation: max angle in degrees, random axis"
     )
     p.add_argument("--tokens", type=int, default=1, help="sub-second tokens per window fed to the GRU")
     p.add_argument("--film", action="store_true", help="chunk-embedding FiLM conditioning of the GRU output")
@@ -271,6 +281,10 @@ def _load_train_trajs(feat, splits=("train",), warp_platforms=(), exclude=()):
             continue
         d = prep_traj(z["imu"], feat)
         d.update(vb=z["vel_body"].astype(np.float32), p=PLATFORMS.index(platform), n=len(rows))
+        # body-frame sensor (mount rotation is exact): every car/dog/human, drones only by the motion check
+        d["rot_ok"] = (
+            platform != "drone" or frame_from_motion(z["imu"], z["quat"], z["ts"], z["vel_body"]) == "body"
+        )
         if (
             platform in warp_platforms
         ):  # GT attitude and sensor law, only to synthesise warped training chunks
@@ -303,10 +317,26 @@ MIRROR = np.array(
 )  # 180 deg about body z: x, y flip (acc, gyro)
 
 
-def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=None, mirror=None):
+def random_rotation(rng, max_rad):
+    """3x3 rotation about a uniformly random axis by an angle uniform in [0, max_rad]."""
+    axis = rng.normal(size=3)
+    k = axis / np.linalg.norm(axis)
+    a = rng.uniform(0.0, max_rad)
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return (np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * K @ K).astype(np.float32)
+
+
+def rotate_mount(raw, R):
+    """IMU samples (n, 6) of a sensor mounted rotated by R: accel and gyro both become R @ x."""
+    return np.concatenate([raw[:, :3] @ R.T, raw[:, 3:] @ R.T], axis=1)
+
+
+def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=None, mirror=None, rot=None):
     """warp: None or (p, wmin, wmax); applies to trajectories loaded with quat/frame (see load_train_trajs).
     mirror: None or (p, platform indices): the chunk is rotated 180 deg about the body z axis (exact for body-frame
-    sensors: accel, gyro and velocity x/y change sign); features are recomputed on the rotated signal."""
+    sensors: accel, gyro and velocity x/y change sign); features are recomputed on the rotated signal.
+    rot: None or (p, max angle in rad): random mount rotation of unwarped, unmirrored chunks of body-frame
+    recordings (sensor axes and target velocity rotate together; features recomputed)."""
     x = np.zeros((B, L, feat.in_ch, WIN), np.float32)
     y = np.zeros((B, L, 3), np.float32)
     yd = np.zeros((B, L, N_SUB, 3), np.float32)
@@ -330,6 +360,10 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=Non
             if mirror and t["p"] in mirror[1] and rng.random() < mirror[0]:
                 xi, ph = windows(prep_traj(t["raw"][a : a + m * WIN] * MIRROR, feat), 0, m, mean, std)
                 vb = vb * MIRROR[:3]
+            elif rot and t["rot_ok"] and rng.random() < rot[0]:
+                R = random_rotation(rng, rot[1])
+                xi, ph = windows(prep_traj(rotate_mount(t["raw"][a : a + m * WIN], R), feat), 0, m, mean, std)
+                vb = vb @ R.T
             else:
                 xi, ph = windows(t, a, m, mean, std)
         x[i, :m], y[i, :m] = xi, vb.reshape(m, WIN, 3).mean(1)
@@ -483,6 +517,39 @@ def warp_check(model, feat, L, mean, std, speeds=WARP_SPEEDS):
     )
 
 
+ROT_CHECK = {"none": None, "pitch45": ("y", 45.0), "roll45": ("x", 45.0), "yaw90": ("z", 90.0)}
+
+
+def rot_check(model, feat, L, mean, std, Xva, iva):
+    """Mount-rotation check: body-frame val recordings with the IMU (and target) rotated by fixed mount rotations;
+    mean per-recording AVE per platform (drones: drone_val_0000-0008, the body-frame ones)."""
+    from scipy.spatial.transform import Rotation
+
+    rows = []
+    for tid, pos in iva.groupby("traj_id", sort=False).indices.items():
+        platform = iva["platform"].iloc[pos[0]]
+        if platform == "drone":
+            z = load_traj("val", tid, platform)
+            if frame_from_motion(z["imu"], z["quat"], z["ts"], z["vel_body"]) != "body":
+                continue
+        raw = Xva[pos].reshape(-1, 6)
+        true = iva[["vx", "vy", "vz"]].to_numpy(np.float32)[pos]
+        for name, spec in ROT_CHECK.items():
+            R = np.eye(3, dtype=np.float32)
+            if spec is not None:
+                R = Rotation.from_euler(spec[0], spec[1], degrees=True).as_matrix().astype(np.float32)
+            pred = predict_traj(model, prep_traj(rotate_mount(raw, R), feat), len(pos), L, mean, std)
+            rows.append(
+                {
+                    "platform": platform,
+                    "rot": name,
+                    "AVE": float(np.linalg.norm(pred - true @ R.T, axis=1).mean()),
+                }
+            )
+    df = pd.DataFrame(rows)
+    return df.pivot_table(index="platform", columns="rot", values="AVE", aggfunc="mean")[list(ROT_CHECK)]
+
+
 def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header, ho=None):
     """Write val_pred.csv, test_submission.csv, report.txt and extra.json for the loaded (best) model.
 
@@ -522,6 +589,12 @@ def final_eval(model, a, feat, mean, std, out, iva, cva, sol, header, ho=None):
         wc = warp_check(model, feat, Li, mean, std)
         extra["warp_check"] = wc.reset_index().to_dict(orient="records")
         lines.append("fast-drone check (val drones replayed at speed s):\n" + wc.round(4).to_string())
+        Xva, _ = load_windows("val")
+        rc = rot_check(model, feat, Li, mean, std, Xva, iva)
+        extra["rot_check"] = rc.reset_index().to_dict(orient="records")
+        lines.append(
+            "mount-rotation check (body-frame val recordings, mean AVE):\n" + rc.round(4).to_string()
+        )
     report = "\n".join(lines) + "\n"
     (out / "report.txt").write_text(report)
     (out / "extra.json").write_text(json.dumps(extra, indent=2))
@@ -543,16 +616,16 @@ class BatchStream(torch.utils.data.IterableDataset):
     number of workers. Trajectory arrays are shared with the workers copy-on-write (fork).
     """
 
-    def __init__(self, trajs, by_platform, a, mean, std, feat, warp, mirror=None):
-        self.args = (trajs, by_platform, a.chunks, a.L, a.shift, mean, std, feat, warp, mirror)
+    def __init__(self, trajs, by_platform, a, mean, std, feat, warp, mirror=None, rot=None):
+        self.args = (trajs, by_platform, a.chunks, a.L, a.shift, mean, std, feat, warp, mirror, rot)
         self.seed = a.seed
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
         rng = np.random.default_rng([self.seed, 0 if info is None else info.id + 1])
-        trajs, by_platform, B, L, shift, mean, std, feat, warp, mirror = self.args
+        trajs, by_platform, B, L, shift, mean, std, feat, warp, mirror, rot = self.args
         while True:
-            yield sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp, mirror)
+            yield sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp, mirror, rot)
 
 
 def _worker_init(_):
@@ -746,6 +819,7 @@ def main():
     warp = (a.warp_p, a.warp_min, a.warp_max) if a.warp_p > 0 else None
     mirror_ids = tuple(PLATFORMS.index(q) for q in a.mirror_platforms.split(","))
     mirror = (a.mirror_p, mirror_ids) if a.mirror_p > 0 else None
+    rot = (a.rot_p, np.radians(a.rot_max)) if a.rot_p > 0 else None
     by_platform = []
     for p in range(4):
         ids = [i for i, t in enumerate(trajs) if t["p"] == p]
@@ -787,7 +861,9 @@ def main():
     )
 
     batches = batch_loader(
-        BatchStream(trajs, by_platform, a, mean, std, feat, warp, mirror), a.workers, pin=dev.type == "cuda"
+        BatchStream(trajs, by_platform, a, mean, std, feat, warp, mirror, rot),
+        a.workers,
+        pin=dev.type == "cuda",
     )
     log, best = [], (np.inf, None)
     for ep in range(1, a.epochs + 1):

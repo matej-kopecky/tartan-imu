@@ -36,3 +36,21 @@ def test_classify_frame_tilted():
     world[:, 2] = 9.81
     assert classify_frame(body, quat) == "body"
     assert classify_frame(world, quat) == "world"
+
+
+def test_mount_rotation_is_a_proper_rotation():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from train_context import random_rotation, rotate_mount
+
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        R = random_rotation(rng, np.radians(45))
+        assert np.allclose(R @ R.T, np.eye(3), atol=1e-6) and np.isclose(np.linalg.det(R), 1.0, atol=1e-6)
+        assert np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))) <= 45 + 1e-3
+    raw = rng.normal(size=(5, 6)).astype(np.float32)
+    out = rotate_mount(raw, R)
+    assert np.allclose(np.linalg.norm(out[:, :3], axis=1), np.linalg.norm(raw[:, :3], axis=1), atol=1e-5)
+    assert np.allclose(out[:, 3:], raw[:, 3:] @ R.T)

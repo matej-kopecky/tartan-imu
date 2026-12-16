@@ -55,3 +55,43 @@ def time_warp(imu: np.ndarray, vel: np.ndarray, quat: np.ndarray, s: float, fram
     f, w, gv, v = lerp(imu[:, :3]), lerp(imu[:, 3:]), lerp(g), lerp(vel)
     imu_new = np.concatenate([s * s * (f - gv) + gv, s * w], axis=1)
     return imu_new.astype(np.float32), (s * v).astype(np.float32)
+
+
+def frame_from_motion(imu: np.ndarray, quat: np.ndarray, ts: np.ndarray, vel_body: np.ndarray) -> str | None:
+    """'body', 'world' or None (gyro and accelerometer disagree): which frame the sensor follows, from motion.
+
+    Unlike classify_frame (gravity only), this also separates level body-frame sensors, whose gravity looks the
+    same in both frames: the gyro is compared with the GT body rate and with the mirrored world rate, the
+    low-passed accelerometer with the GT specific force in body and world axes (best lag within +-100 ms).
+    """
+    from scipy.signal import butter, savgol_filter, sosfiltfilt
+    from scipy.spatial.transform import Rotation
+
+    def min_rmse(raw, ref, margin):
+        n = len(raw)
+        return min(
+            np.sqrt(
+                np.mean(np.sum((raw[margin : n - margin] - ref[margin + k : n - margin + k]) ** 2, axis=1))
+            )
+            for k in range(-20, 21, 2)
+        )
+
+    if len(imu) < 400:
+        return None
+    rot = Rotation.from_quat(quat.astype(np.float64))
+    dt = np.maximum(np.diff(ts.astype(np.float64)), 1e-4)
+    body_rate = (rot[:-1].inv() * rot[1:]).as_rotvec() / dt[:, None]
+    gyro = imu[:-1, 3:].astype(np.float64)
+    g_body = min_rmse(gyro, body_rate, 20)
+    g_world = min_rmse(gyro, rot[:-1].apply(body_rate) * [1.0, -1.0, -1.0], 20)
+    world_force = savgol_filter(rot.apply(vel_body.astype(np.float64)), 41, 2, deriv=1, delta=0.005, axis=0)
+    world_force += [0.0, 0.0, G]
+    sos = butter(3, 3, fs=200, output="sos")
+    acc = sosfiltfilt(sos, imu[:, :3].astype(np.float64), axis=0)
+    a_body = min_rmse(acc, sosfiltfilt(sos, rot.inv().apply(world_force), axis=0), 60)
+    a_world = min_rmse(acc, sosfiltfilt(sos, world_force, axis=0), 60)
+    if g_body < g_world and a_body < a_world:
+        return "body"
+    if g_world < g_body and a_world < a_body:
+        return "world"
+    return None
