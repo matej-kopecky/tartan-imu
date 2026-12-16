@@ -402,7 +402,8 @@ def sample_batch(trajs, by_platform, rng, B, L, shift, mean, std, feat, warp=Non
 def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
     """n windows of a prepared trajectory starting at sample `start` -> (n, 3) velocities.
 
-    with_dense: also return the mean of the dense sub-step head per window (or None if the model has none).
+    with_dense: also return the mean of the dense sub-step head per window (or None if the model has none);
+    "full" returns the sub-steps themselves, (n, N_SUB, 3).
     """
     model.eval()
     dev = next(model.parameters()).device
@@ -434,16 +435,21 @@ def predict_traj(model, d, n, L, mean, std, start=0, with_dense=False):
         torch.stack([f[s : s + Lc] for s in starts]), phys=ph, sub=sb, tok=tb
     )
     w = (np.hanning(Lc + 2)[1:-1] + 0.1).astype(np.float32)[:, None]
-    acc, accd, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
+    full = with_dense == "full"
+    acc, wsum = np.zeros((n, 3), np.float32), np.zeros((n, 1), np.float32)
+    accd = np.zeros((n, N_SUB, 3) if full else (n, 3), np.float32)
     v = v.float().cpu().numpy()  # one device->host copy, not one per chunk
-    vd = dense.float().mean(2).cpu().numpy() if dense is not None else None
+    vd = None
+    if dense is not None:
+        vd = dense.float().cpu().numpy() if full else dense.float().mean(2).cpu().numpy()
+    wd = w[:, :, None] if full else w
     for j, s in enumerate(starts):
         acc[s : s + Lc] += v[j] * w
         if vd is not None:
-            accd[s : s + Lc] += vd[j] * w
+            accd[s : s + Lc] += vd[j] * wd
         wsum[s : s + Lc] += w
     if with_dense:
-        return acc / wsum, (accd / wsum if vd is not None else None)
+        return acc / wsum, (accd / (wsum[:, :, None] if full else wsum) if vd is not None else None)
     return acc / wsum
 
 

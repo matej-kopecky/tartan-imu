@@ -227,6 +227,23 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     (0.7-10 with the motion label). Val 0.1655 / 0.1766 vs 0.1690 / 0.1730: mean 0.1710 both, a wash. Val racing
     recordings did not improve (drone_val_0007 / 0008 worse at both seeds, 4 recordings only). Physically right
     but no measurable gain: the default stays `gravity` so the recipe is unchanged.
+- **Per-recording physics estimator (2026-12-16, `src/timu/estimator.py`, `scripts/estimator_eval.py`; design and
+  review by gpt-6.3-astra + gpt-6.2-sol, `~/panel-runs/20261216T101258Z-*`, `20261216T104019Z-*`).** Whole-recording
+  sparse least squares on body-frame recordings (raw-IMU rule: gyro 2nd-difference noise floor > 0.003 rad/s; val:
+  all car/dog/human + drone_val_0000-0008): v_k, g_k per window with exact window-mean factors, gyro transport,
+  accel bias. Setting C (sigma meas 0.05, v 0.1/step, g 0.02, g0 1.0, ba 0.02; chosen on c128_lr4 val in-sample,
+  324-config grid, broad optimum): val 0.1691 -> 0.1660 (seed 0), 0.1730 -> 0.1702 (seed 1, not tuned on), every
+  platform better. Stacks with the drone readout gate: 0.1643 -> 0.1614 / 0.1699 -> 0.1663. The gain is
+  high-frequency smoothing only; what did not work, measured:
+  - Slow-error removal on ground platforms is out of reach: the network's error low-passed over 16 s is only
+    .031-.036 m/s (car/dog/human), while IMU dead reckoning from the TRUE velocity, with GT gravity and a fitted
+    mount rotation + accel bias, is off by .42-.56 m/s after 16 s (.68-.99 after 32 s). Car/dog 1-s residuals
+    have lag-1 autocorrelation -0.4 to -0.5 (label jitter: 200 Hz labels average |dv/dt| 10-18 m/s^2).
+  - Network-side calibration (rotation/scale/offset per recording, linearised and iterated) blows up on real data
+    (0.21-0.66): weakly observable directions absorb model errors. Off.
+  - Zero-velocity anchoring: even the oracle only 0.1691 -> 0.1675.
+  - Whole-recording (60 s) world fits for world-frame drones, also with a fitted gyro bias and a changing accel
+    bias (`timu.physics.world_fit_full`, `scripts/world_fit_eval.py`): mean AVE .38-.49 vs network .20. Keep 16 s.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

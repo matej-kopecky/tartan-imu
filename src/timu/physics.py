@@ -312,3 +312,83 @@ def world_fit(
         if res < best[0]:
             best = (res, prop)
     return best[1], best[0]
+
+
+def _world_terms(raw: np.ndarray, m: int, b_g: np.ndarray, dt: float = 1 / FS, g: float = 9.81):
+    """_world_design with a gyro bias b_g (raw gyro axes) removed, plus the quadratic drift term Mq (window mean of
+    Q_t^T t^2). Returns M0, c, Md, Mq (m,3,3)/(m,3)."""
+    x = raw.astype(np.float64)
+    f, w = x[:, :3], (x[:, 3:] - b_g) * np.array([1.0, -1.0, -1.0])
+    conj = np.array([-1.0, -1.0, -1.0, 1.0])
+    dq = quat_exp(0.5 * (w[:-1] + w[1:]) * dt) * conj
+    Qt = quat_to_R(_cumprod_quat(np.concatenate([np.array([[0.0, 0.0, 0.0, 1.0]]), dq])))
+    T = len(x)
+    A = np.cumsum(f - np.array([0.0, 0.0, g]), axis=0) * dt
+    t = (np.arange(T) + 1) * dt
+    M0 = Qt.reshape(m, WIN, 3, 3).mean(1)
+    c = np.einsum("tij,tj->ti", Qt, A).reshape(m, WIN, 3).mean(1)
+    Md = (Qt * t[:, None, None]).reshape(m, WIN, 3, 3).mean(1)
+    Mq = (Qt * (t * t / 2)[:, None, None]).reshape(m, WIN, 3, 3).mean(1)
+    return M0, c, Md, Mq
+
+
+def world_fit_full(
+    raw: np.ndarray,
+    vhat: np.ndarray,
+    gyro_bias: bool = True,
+    quad: bool = True,
+    drift_sigma: float = 0.05,
+    quad_sigma: float = 0.005,
+    gb_max: float = 0.06,
+    noise_sigma: float = 0.3,
+):
+    """Whole-recording world-law fit (after 1st place): start velocity V0, accel bias (linear velocity drift d),
+    optionally a linearly changing accel bias (quadratic drift q), start attitude R0 (Procrustes, 4 yaw starts) and
+    a gyro bias b_g (|b_g| <= gb_max rad/s per axis, Nelder-Mead from several starts). Returns (proposal, rms residual,
+    b_g)."""
+    from scipy.optimize import minimize
+
+    m = len(vhat)
+    nq = 9 if quad else 6
+
+    def inner(bg):
+        M0, c, Md, Mq = _world_terms(raw, m, bg)
+        cols = [M0, Md] + ([Mq] if quad else [])
+        Aeq = np.concatenate(cols, axis=2).reshape(m * 3, nq)
+        lam_d, lam_q = (noise_sigma / drift_sigma) ** 2, (noise_sigma / quad_sigma) ** 2
+        Preg = np.diag([0.0] * 3 + [lam_d] * 3 + ([lam_q] * 3 if quad else []))
+        best = (np.inf, None)
+        for yaw in (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi):
+            cy, sy = np.cos(yaw), np.sin(yaw)
+            R0 = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+            for _ in range(8):
+                y = (vhat @ R0.T - c).reshape(m * 3)
+                theta = np.linalg.solve(Aeq.T @ Aeq + Preg + 1e-9 * np.eye(nq), Aeq.T @ y)
+                u = (Aeq @ theta).reshape(m, 3) + c
+                U, _, Vt = np.linalg.svd(u.T @ vhat)
+                D = np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))])
+                R0 = U @ D @ Vt
+            prop = u @ R0
+            res = float(np.sqrt(np.mean(np.sum((prop - vhat) ** 2, axis=1))))
+            if res < best[0]:
+                best = (res, prop)
+        return best
+
+    if not gyro_bias:
+        res, prop = inner(np.zeros(3))
+        return prop, res, np.zeros(3)
+    best = (np.inf, None, None)
+    for x0 in ([0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 0.02], [0.0, 0.0, -0.02]):
+
+        def cost(bg):
+            if np.abs(bg).max() > gb_max:
+                return 1e3 + np.abs(bg).max()
+            return inner(bg)[0]
+
+        r = minimize(
+            cost, np.array(x0), method="Nelder-Mead", options={"xatol": 1e-4, "fatol": 1e-5, "maxiter": 200}
+        )
+        if r.fun < best[0]:
+            res, prop = inner(r.x)
+            best = (res, prop, r.x)
+    return best[1], best[0], best[2]
