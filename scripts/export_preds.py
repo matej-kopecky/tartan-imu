@@ -17,7 +17,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_context as tc
 
-from timu.data import PROCESSED_DIR, REPO, WIN, load_windows
+from timu.data import PROCESSED_DIR, REPO, WIN, holdout_ids, load_windows
 
 
 def main():
@@ -25,6 +25,9 @@ def main():
     ap.add_argument("run")
     ap.add_argument("--split", default="val")
     ap.add_argument("--threads", type=int, default=10)
+    ap.add_argument(
+        "--only", default=None, help="predict only these trajectories (a HOLDOUTS name or id list)"
+    )
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     run = REPO / "experiments" / a.run
@@ -40,6 +43,9 @@ def main():
     L = args.infer_L or args.L
 
     X, idx = load_windows(a.split)
+    if a.only:
+        keep = idx["traj_id"].isin(holdout_ids(a.only)).to_numpy()
+        X, idx = X[keep], idx[keep].reset_index(drop=True)
     n_all, offs = len(idx), np.array(tc.TTA_OFFSETS)
     v = np.zeros((n_all, 3), np.float32)
     dense = np.zeros((n_all, tc.N_SUB, 3), np.float32)
@@ -56,7 +62,7 @@ def main():
                     voff[pos[k0 : k0 + n - 1], j] = tc.predict_traj(
                         model, d, n - 1, L, mean, std, start=start
                     )
-    out = PROCESSED_DIR / f"preds_{a.run}_{a.split}.npz"
+    out = PROCESSED_DIR / f"preds_{a.run}_{a.split}{'_' + a.only if a.only else ''}.npz"
     np.savez(out, window_id=idx["window_id"].to_numpy(), v=v, dense=dense, offsets=offs, voff=voff)
     print(f"wrote {out}")
 

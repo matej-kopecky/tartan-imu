@@ -246,6 +246,31 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     bias (`timu.physics.world_fit_full`, `scripts/world_fit_eval.py`): mean AVE .38-.49 vs network .20. Keep 16 s.
   - Global output gain (all windows x k), checked in passing: x1.01 gives -0.001 / -0.0004 (net), -0.001 / -0.0007
     (estC); x1.04 is worse. Not worth a tuned constant.
+- **Near-repeat trajectories inside a split: recording-grouped CV on val overstates post-hoc models (2026-12-16).**
+  Drone-B flights repeat within a split: val 0041/0042/0045/0046 (and 0040, 0044), 0017/0018, 0024/0025, 0026/0027
+  have GT body velocities within 3-25 % of each other at a 0-2 s lag, with different IMU data. Across splits there
+  are no repeats: no val world-frame recording matches a train one (best relative |dv| median 0.86, none < 0.35),
+  and no test recording's network prediction matches any train/val GT (median 0.92, none < 0.35; the same detector
+  finds 31 % of val recordings repeating another val recording). Inside train the repeats are mostly neighbouring
+  ids, plus 0044-0053 <-> 0105-0114 and 0227-0245 <-> 0251-0266. Consequences:
+  - CV for anything fitted on val must group near-repeats (`scripts/slow_residual.py --group velocity`:
+    connected components of GT-velocity matches < 30 %, 31 groups for the 39 world-frame val drones).
+  - The world-drone residual model (HistGradientBoosting on 8/16/32-s world-fit corrections, fit residuals,
+    spread, TTA spread, motion stats; raw residual target) looked like 0.1691 -> 0.1622 / 0.1730 -> 0.1656 with
+    recording folds; with velocity groups 0.167-0.170 / 0.171-0.175: no gain. Low-passed targets are worse.
+  - The readout gate {net, 16-s world fit} also shrinks: seed 0 -0.004 -> -0.001/-0.0025, seed 1 -0.001/+0.006.
+    It still gave -0.012 public / -0.008 private on test (c_ft_e400_tv, 2026-11-25), so val under-reads it now.
+  - Fold networks for out-of-fold train predictions: `--exclude dB0..dB3` (HOLDOUTS: contiguous id blocks
+    43-114 / 115-170 / 171-226 / 227-288 that no repeat pair crosses) with encoder inits
+    `window_cnn_aux_dB<k>` trained without the block (val 0.464 / 0.405 / 0.422 / 0.402 vs 0.401).
+  - Result (rejected): the fold networks (dB<k>_s0, standard recipe) are much worse on unseen drone-B sessions
+    than the full network is on val: held-out drone AVE .70 / .52 / .78 / .49 m/s vs .27 on val; their val score
+    0.264 / 0.188 / 0.186 / 0.195 (full 0.169). Each block holds flight styles the rest does not cover. The residual
+    model trained on their 246 out-of-fold recordings over-corrects the full network: val 0.1691 -> 0.1794,
+    0.1730 -> 0.1822; scaled x0.25 (tuned on val) -0.0014 / -0.0019, about the gate's honest gain. Dropped.
+  - Side lesson: drone-B generalisation across sessions is the real drone problem: removing a quarter of the
+    sessions doubles to triples the held-out drone error. More session diversity (or augmentation that mimics
+    unseen flight styles) matters more than post-hoc correction.
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few

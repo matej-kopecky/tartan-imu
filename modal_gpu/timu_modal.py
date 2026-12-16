@@ -32,8 +32,8 @@ image = (
     .add_local_dir("src", f"{WS}/src", ignore=IGNORE)
     .add_local_dir("scripts", f"{WS}/scripts", ignore=IGNORE)
 )
-# encoder inits (--init): window_cnn_aux is the default; window_cnn_aux_ho was trained with --exclude racing
-for _init in ("window_cnn_aux", "window_cnn_aux_ho"):
+# encoder inits (--init): window_cnn_aux is the default; window_cnn_aux_ho / _dB<k> were trained with --exclude
+for _init in ("window_cnn_aux", "window_cnn_aux_ho", *(f"window_cnn_aux_dB{k}" for k in range(4))):
     if Path(f"experiments/{_init}/best.pt").exists():
         for _f in ("best.pt", "norm.npz"):
             image = image.add_local_file(f"experiments/{_init}/{_f}", f"{WS}/experiments/{_init}/{_f}")

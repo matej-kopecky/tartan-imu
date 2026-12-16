@@ -29,7 +29,13 @@ SPLITS = ("train", "val", "test")
 # racing: the racing-drone flights drone_train_0027-0042, eight physical flights x two IMUs (each pair stays
 # together). drone_train_0019-0026 (four more racing flights) stay in train, so the family is seen but these
 # flights are not, as on test. Val has only two racing flights (drone_val_0005-0008).
-HOLDOUTS = {"racing": tuple(f"drone_train_{i:04d}" for i in range(27, 43))}
+# racing: drone-A racing IMUs. dB0-dB3: the world-frame drone-B recordings in four contiguous id blocks, cut so that
+# no near-repeat trajectory (GT body velocity within 30 %) crosses a block (fold networks for out-of-fold predictions)
+_DB_BLOCKS = ((43, 115), (115, 171), (171, 227), (227, 289))
+HOLDOUTS = {
+    "racing": tuple(f"drone_train_{i:04d}" for i in range(27, 43)),
+    **{f"dB{k}": tuple(f"drone_train_{i:04d}" for i in range(a, b)) for k, (a, b) in enumerate(_DB_BLOCKS)},
+}
 
 
 def holdout_ids(spec: str | None) -> tuple[str, ...]:
