@@ -7,6 +7,7 @@ hero          the longest validation recording of each platform, integrated from
               (experiments/dilA_s0, trained on train only) with ground-truth orientation, as the metric does
 architecture  the model along the time axis of one recording
 ladder        private-leaderboard score after each idea (submissions/LOG.md)
+social        1280x640 social preview PNG for the GitHub repository settings (from the hero data)
 """
 
 import os
@@ -195,6 +196,70 @@ def hero(theme: str, data: dict):
     fig.text(x + 0.018, ly, "start", color=t["muted"], fontsize=8.6, va="center")
     fig.subplots_adjust(left=0.02, right=0.985, top=0.9, bottom=0.2)
     save(fig, "hero", theme)
+
+
+def social(data: dict):
+    """1280x640 PNG for the repository's social preview (uploaded by hand in the GitHub repo settings)."""
+    t = THEMES["dark"]
+    fig = plt.figure(figsize=(12.8, 6.4), dpi=100)
+    fig.patch.set_facecolor(t["bg"])
+    fig.text(
+        0.045, 0.86, "One network, four bodies", color=t["ink"], fontsize=36, fontweight="bold", va="center"
+    )
+    fig.text(
+        0.045,
+        0.765,
+        "Velocity from a raw IMU for a car, a robot dog, a drone and a walking person, with one set of weights",
+        color=t["muted"],
+        fontsize=15.5,
+        va="center",
+    )
+    fig.text(
+        0.045,
+        0.70,
+        "Kaggle TartanIMU Challenge, IROS 2026: late private score 0.155, would place 4th of 132",
+        color=t["ink"],
+        fontsize=15.5,
+        va="center",
+    )
+    names = {"car": "Car", "dog": "Robot dog", "drone": "Drone", "human": "Person walking"}
+    for i, platform in enumerate(("car", "dog", "drone", "human")):
+        ax = fig.add_axes((0.045 + i * 0.235, 0.12, 0.205, 0.44))
+        Q, P = data[platform]["Q"][:, :2], data[platform]["P"][:, :2]
+        both = np.vstack([Q, P])
+        c = (both.min(0) + both.max(0)) / 2
+        Q, P, half = Q - c, P - c, 0.53 * np.ptp(both, axis=0).max()
+        ax.set_facecolor(t["bg"])
+        ax.plot(Q[:, 0], Q[:, 1], color=t["gt"], lw=3.4, solid_capstyle="round", solid_joinstyle="round")
+        ax.plot(P[:, 0], P[:, 1], color=t["accent"], lw=1.4, solid_capstyle="round", solid_joinstyle="round")
+        ax.scatter(*Q[0], s=46, color=t["ink"], zorder=3, linewidths=0)
+        ax.set_xlim(-half, half)
+        ax.set_ylim(-half, half)
+        ax.set_aspect("equal")
+        ax.axis("off")
+        ax.set_title(names[platform], color=t["ink"], fontsize=15, fontweight="bold", loc="left", pad=8)
+    ly = 0.06
+    fig.lines.append(plt.Line2D([0.045, 0.07], [ly, ly], color=t["gt"], lw=3.4, transform=fig.transFigure))
+    fig.text(0.077, ly, "ground truth", color=t["muted"], fontsize=12.5, va="center")
+    fig.lines.append(
+        plt.Line2D([0.18, 0.205], [ly, ly], color=t["accent"], lw=1.8, transform=fig.transFigure)
+    )
+    fig.text(
+        0.212, ly, "path integrated from the predicted velocity", color=t["muted"], fontsize=12.5, va="center"
+    )
+    fig.text(
+        0.955,
+        ly,
+        "github.com/silverhardliner/tartan-imu",
+        color=t["muted"],
+        fontsize=12.5,
+        va="center",
+        ha="right",
+    )
+    path = OUT / "social-preview.png"
+    fig.savefig(path, facecolor=t["bg"], dpi=100, metadata={"Software": None})
+    plt.close(fig)
+    print(f"wrote {path.relative_to(ROOT)}")
 
 
 # --------------------------------------------------------------------------------------------- ladder
@@ -490,13 +555,16 @@ def architecture(theme: str, imu: np.ndarray, v: np.ndarray):
 
 
 def main(which: list[str]):
-    which = which or ["hero", "ladder", "architecture"]
-    if "hero" in which:
+    which = which or ["hero", "ladder", "architecture", "social"]
+    if "hero" in which or "social" in which:
         data = hero_data()
         for k, d in data.items():
             print(f"  {k}: {d['traj']} {d['length']:.0f} m {d['minutes']:.1f} min rms {d['rms']:.2f} m")
+    if "hero" in which:
         for theme in THEMES:
             hero(theme, data)
+    if "social" in which:
+        social(data)
     if "ladder" in which:
         for theme in THEMES:
             ladder(theme)
