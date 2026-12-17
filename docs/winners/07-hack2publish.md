@@ -262,7 +262,7 @@ Ours: val 0.218 (train only), private 0.237 (train+val). That is about their v1 
        0.166–0.174).
    - Their scale: ~2 M parameters in the conv/TCN trunk vs our 158K CNN. 40k steps × 64 chunks × 16 s
      ≈ 41 M window-seconds vs our 16k × 16 × 64 s ≈ 16 M.
-   - Caveat: our own 400-epoch run gave only −0.003 and GRU hidden 256 gave nothing (commit `2a405c7`). So the
+   - Caveat: our own 400-epoch run gave only −0.003 and GRU hidden 256 gave nothing (commit `c924494`). So the
      lever is probably the **encoder** capacity plus augmentation that keeps a long schedule from
      overfitting, not epochs alone (inferred).
    - Effort: medium (bigger encoder; ~3–4 h T4 per final run).
