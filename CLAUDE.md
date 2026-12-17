@@ -84,7 +84,12 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
   runs two configs on one GPU (3 workers each; at 32 chunks 13 % cheaper per run, 1.5x slower each).
   **Best model since 2026-12-16:** the standard recipe plus `--enc-arch dilated --init experiments/dil_win_aux`
   (encoder init from `train_window.py --arch dilated --aux 0.1 --device cuda`; ship it with
-  `TIMU_INITS=dil_win_aux`), ~5.7 s/epoch, ~1 h and ~$1.2 per run on an A10G.
+  `TIMU_INITS=dil_win_aux`), ~5.7 s/epoch (6.8 with --train-on-val), ~1 h per 600 epochs.
+  **Cost:** ~$1.50 per container-hour (A10G $1.10 + 8 CPUs + memory, Modal billing report 2026-12-16), so ~$1.45
+  per 600-epoch dilated run, ~$1.70 for its train+val twin.
+  **The launcher spawns the runs and exits** (since 2026-12-17), so a laptop shutdown cannot stop them; it refuses
+  to start without `--detach`. Follow with `modal app list`; reports come from the Volume. `--wait` keeps the old
+  attached mode, whose runs die with the client (a shutdown lost two 1200-epoch runs on 2026-12-16).
 - Kaggle GPU (fallback; the free queue has taken 35 min to 3.5 h to start): edit `RUNS` in `kaggle_gpu/kernel/run.py`, then `kaggle_gpu/build_code_dataset.sh version`
   (uploads src/, scripts/ and the encoder init as the private dataset `matjkopeck/tartan-imu-code`) and
   `kaggle kernels push -p kaggle_gpu/kernel`. Results: `kaggle kernels output matjkopeck/tartan-imu-gpu-runs

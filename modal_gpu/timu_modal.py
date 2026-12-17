@@ -131,11 +131,29 @@ def train(group: str, script: str = "train_context.py", cpus: int = 8):
 
 
 @app.local_entrypoint()
-def main(runs: str = "", script: str = "train_context.py", group_size: int = 1):
-    """--runs "name:args;name:args;..."; --group-size k runs k configs at a time on one GPU (set TIMU_CPU accordingly)."""
+def main(runs: str = "", script: str = "train_context.py", group_size: int = 1, wait: bool = False):
+    """--runs "name:args;name:args;..."; --group-size k runs k configs at a time on one GPU (set TIMU_CPU accordingly).
+
+    By default the runs are spawned and this client exits at once, so nothing depends on this machine staying up;
+    results land on the Volume (`modal app list`, `modal volume get timu-data experiments/<run> experiments/`).
+    That needs `modal run --detach`: a non-detached app stops, with its runs, as soon as this client exits.
+    --wait keeps the client attached and prints each report, but then the runs die with it (a laptop shutdown
+    lost two 1200-epoch runs on 2026-12-16; Modal keeps only the last-started call of a detached app whose
+    client dies).
+    """
+    import sys
+
     configs = [r for r in (runs.split(";") if runs else DEFAULT_RUNS) if r.strip()]
     groups = ["|".join(configs[i : i + group_size]) for i in range(0, len(configs), group_size)]
     cpus = int(os.environ.get("TIMU_CPU", "8"))
+    if not wait:
+        if not {"-d", "--detach"} & set(sys.argv):
+            raise SystemExit("launch with `modal run --detach ...` (or pass --wait to stay attached)")
+        for g in groups:
+            call = train.spawn(g, script, cpus)
+            print(f"spawned {call.object_id}: {g}", flush=True)
+        print("runs continue on Modal after this client exits; follow with `modal app list`", flush=True)
+        return
     for results in train.starmap([(g, script, cpus) for g in groups]):
         for name, rc, report in results:
             print(f"== {name} exit {rc}\n{report}", flush=True)
