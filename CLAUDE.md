@@ -94,5 +94,8 @@ data/                       gitignored: raw/ (competition files), processed/ (ca
   (uploads src/, scripts/ and the encoder init as the private dataset `matjkopeck/tartan-imu-code`) and
   `kaggle kernels push -p kaggle_gpu/kernel`. Results: `kaggle kernels output matjkopeck/tartan-imu-gpu-runs
   -p build/gpu-out` (experiments/<run>/ with log, report, val_pred, test_submission).
+  Push with `--accelerator NvidiaTeslaT4` (2x T4, 4 CPUs; `run.py` puts one run on each GPU). Smoke-test a new
+  setup with `EPOCHS = "3"` first. Measured 2026-12-17 (queue started at once): the dilated model at 1200 epochs
+  took 6.5 h (train only) and 9.4 h (train+val) in fp32, ~4x slower than the A10G; sessions stop at 12 h.
 - Record every run (config, val score, per-platform AVE/ATE20) in `experiments/README.md`.
 - Before a late submission: train on train+val only after the recipe is fixed on val.

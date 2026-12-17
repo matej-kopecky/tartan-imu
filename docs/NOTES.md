@@ -315,6 +315,10 @@ Newest first in each section. Sources: `docs/discussions/DIGEST.md` (thread ids 
     epoch and -0.0115 over the last 50 epochs vs -0.0111 at the best epoch, so no selection optimism. Untested:
     which of width / depth / dilation carries the gain (the reviewers' control: same widths, dilation 1).
     Both recommend dilA at 1200 epochs (24K updates) as the next run (~2 h, ~$2.5 train-only, more for the twin).
+  - **dilA at 1200 epochs (2026-12-17, Kaggle T4 x2, fp32): no gain.** Val 0.1616 vs 0.1617 at 600 epochs (car
+    and human better, drone 0.263 vs 0.259 AVE worse); with the physics readout 0.1579 vs 0.1567 (OOF), so the
+    twin was not submitted. The base model's -0.003 from longer training does not carry over to the wider
+    encoder. (A first attempt on Modal died when the laptop shut down; see the launcher fix.)
 - Report: `scripts/make_report.py` → `reports/overview.html` (gitignored). Findings from building it: the
   "car" is a slow ground vehicle (almost always < 1.3 m/s); steady driving gives nearly flat IMU traces; the
   costliest single val recordings are car and human, because each platform's 25 % is split between few
