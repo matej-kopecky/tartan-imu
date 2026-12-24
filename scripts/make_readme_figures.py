@@ -250,7 +250,7 @@ def social(data: dict):
     fig.text(
         0.955,
         ly,
-        "github.com/silverhardliner/tartan-imu",
+        "github.com/matej-kopecky/tartan-imu",
         color=t["muted"],
         fontsize=12.5,
         va="center",
